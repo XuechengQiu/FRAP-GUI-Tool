@@ -1,32 +1,4 @@
-"""
-FRAP_GUI_Tool.py - Fiji GUI FRAP analysis tool (Jython 2.7 / ImageJ 1.x API)
-
-ROI roles (managed in the GUI ROI panel, stored in RoiManager):
-  bleach  required, red
-  ref     optional, green (unbleached reference)
-  bg      optional, blue (background)
-
-Pipeline:
-  background subtraction -> pre-bleach normalization -> reference correction
-  -> fit: offset single exp / no-offset single exp / double exp (fast+slow),
-     multi-start OLS k-grid search with convergence flag
-
-Time-segment settings:
-  - pre-bleach frames: number of frames before the bleach frame used to
-    estimate the baseline mean (0 = use every frame before bleach).
-  - bleach frame: detected automatically (trough) or set manually.
-  - fit end frame: last frame included in the fit (blank = last frame);
-    adjustable live with the slider in the dynamic curve window.
-
-Outputs: k, tau, t1/2, plateau F_inf, Mobile fraction (Recovery %),
-immobile fraction, R2, dynamic plot (slider), ResultsTable, CSV export.
-
-Usage:
-  1. Open this file in Fiji Script Editor and press Run; or
-  2. Copy to Fiji.app/plugins/Scripts/ and start from the Plugins menu.
-
-Note: this tool does not invert a diffusion coefficient (D).
-"""
+"""FRAP GUI analysis tool (Jython 2.7 / ImageJ 1.x). See bundled manual MD."""
 
 import math
 
@@ -34,16 +6,22 @@ from ij import IJ, WindowManager
 from ij.plugin.frame import RoiManager
 from ij.process import ImageStatistics
 from ij.measure import Measurements, ResultsTable
-from ij.gui import Plot, PlotWindow, Roi, ImageCanvas
+from ij.gui import Roi
 from ij.plugin import ChannelSplitter
-from ij.io import FileSaver
+
+from com.itextpdf.text import Document, Rectangle
+from com.itextpdf.text.pdf import PdfWriter
+from com.itextpdf.awt import PdfGraphics2D
 
 from java.io import File, FileInputStream, FileOutputStream
 from java.util import Date, Properties
 from java.text import SimpleDateFormat
 from java.lang import Thread, Runnable
 from java.awt import Color, BorderLayout, GridLayout, FlowLayout, Dimension, Window
-from java.awt import Checkbox, Container
+from java.awt import Checkbox, Container, BasicStroke, Font, RenderingHints
+from java.awt.geom import Path2D
+from java.awt.image import BufferedImage
+from javax.imageio import ImageIO
 from javax.swing import (JFrame, JPanel, JLabel, JTextField, JButton, JComboBox,
                          JCheckBox, JRadioButton, ButtonGroup, JTextArea,
                          JFileChooser, JOptionPane, JSpinner, JScrollPane,
@@ -53,19 +31,8 @@ from javax.swing import SwingUtilities
 from javax.swing.event import ChangeListener
 from java.awt.event import ActionListener
 
-
-# ---------------------------------------------------------------------------
-# Export folder setting - edit this line, nothing else needed.
-#
-#   DEFAULT_EXPORT_DIR = r"D:\Data\FRAP_results"   -> always start here
-#   DEFAULT_EXPORT_DIR = r""                       -> remember last used folder,
-#                                                     else the folder of the
-#                                                     currently open image
-# Use the r"..." form (raw string) so backslashes are taken literally.
-# ---------------------------------------------------------------------------
+# Export folder: set a fixed path, or r"" to remember last used / image folder.
 DEFAULT_EXPORT_DIR = r""
-
-
 
 def _is_nan(v):
     if v is None:
@@ -75,12 +42,10 @@ def _is_nan(v):
     except Exception:
         return False
 
-
 def _fmt(v, unit=""):
     if v is None or _is_nan(v):
         return "NA"
     return "%.4g%s" % (v, unit)
-
 
 def _csv_escape(s):
     if s is None:
@@ -88,7 +53,6 @@ def _csv_escape(s):
     txt = str(s).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
     txt = txt.replace('"', '""')
     return '"%s"' % txt
-
 
 def _safe_filename(name, fallback="image"):
     """Make an image title safe for use as a file-name prefix."""
@@ -103,10 +67,213 @@ def _safe_filename(name, fallback="image"):
     txt = "_".join(txt.split())
     return txt[:120] or fallback
 
+def _figure_base(path):
+    """Strip a trailing .pdf/.png so paired outputs share one stem."""
+    p = path.lower()
+    if p.endswith(".pdf") or p.endswith(".png"):
+        return path[:-4]
+    return path
 
-# ----------------------------------------------------------------------------
+def _open_export_stream(path):
+    """Open an output stream. If the target is locked by another process
+    (e.g. the figure still open in Illustrator/Reader), fall back to _v2, _v3 ...
+    Returns (FileOutputStream, actual_path). Re-raises the last error if every
+    candidate is unavailable."""
+    base = _figure_base(path)
+    if path.lower().endswith(".pdf"):
+        ext = ".pdf"
+    elif path.lower().endswith(".png"):
+        ext = ".png"
+    else:
+        ext = ""
+    candidates = [path]
+    for i in range(2, 12):
+        candidates.append("%s_v%d%s" % (base, i, ext))
+    last_err = None
+    for cand in candidates:
+        try:
+            return FileOutputStream(cand), cand
+        except Exception as e:
+            last_err = e
+    raise last_err
+
+# Self-drawn Java2D plot (used for both on-screen preview and vector PDF)
+
+def _nice_step(lo, hi, target=5):
+    if hi <= lo:
+        return 1.0
+    raw = (hi - lo) / float(target)
+    mag = 10.0 ** math.floor(math.log10(raw))
+    norm = raw / mag
+    for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if norm <= mult:
+            return mult * mag
+    return 10.0 * mag
+
+def _axis_ticks(lo, hi, step):
+    out = []
+    v = math.ceil(lo / step) * step
+    while v <= hi + 1e-9:
+        out.append(v)
+        v += step
+    return out
+
+def _tick_str(v):
+    if abs(v) < 1e-12:
+        return "0"
+    return "%.3g" % v
+
+def _draw_plot(g, res, W, H):
+    left, right, top, bottom = 96.0, 22.0, 30.0, 48.0
+    pw = W - left - right
+    ph = H - top - bottom
+    if pw < 40:
+        pw = 40.0
+    if ph < 40:
+        ph = 40.0
+
+    xs = [t for t in res.t if not _is_nan(t)]
+    xmin = 0.0
+    xmax = max(xs) if xs else 1.0
+    ys = [v for v in res.norm if not _is_nan(v)]
+    ymin = min(ys) if ys else 0.0
+    ymax = max(ys) if ys else 1.0
+    if res.fit_y:
+        fy = [v for v in res.fit_y if not _is_nan(v)]
+        if fy:
+            ymin = min(ymin, min(fy))
+            ymax = max(ymax, max(fy))
+    pad = 0.08 * (ymax - ymin) if ymax > ymin else 0.1
+    ylo = ymin - pad if ymin < 0.0 else max(0.0, ymin - pad)
+    yhi = ymax + pad
+    if yhi <= ylo:
+        yhi = ylo + 1.0
+    if xmax <= xmin:
+        xmax = xmin + 1.0
+
+    def I(v):
+        return int(round(v))
+
+    def X(x):
+        return I(left + (x - xmin) / (xmax - xmin) * pw)
+
+    def Y(y):
+        return I(top + (yhi - y) / (yhi - ylo) * ph)
+
+    g.setFont(Font("SansSerif", Font.PLAIN, 12))
+    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                       RenderingHints.VALUE_ANTIALIAS_ON)
+
+    # Grid: dashed, 50% opaque gray.
+    grid_color = Color(0x99, 0x99, 0x99, 128)
+    grid_stroke = BasicStroke(1.0, BasicStroke.CAP_BUTT,
+                              BasicStroke.JOIN_MITER, 10.0,
+                              [4.0, 4.0], 0.0)
+    g.setColor(grid_color)
+    g.setStroke(grid_stroke)
+    for xt in _axis_ticks(xmin, xmax, _nice_step(xmin, xmax, 6)):
+        g.drawLine(I(X(xt)), I(top), I(X(xt)), I(top + ph))
+    for yt in _axis_ticks(ylo, yhi, _nice_step(ylo, yhi, 5)):
+        g.drawLine(I(left), I(Y(yt)), I(left + pw), I(Y(yt)))
+
+    # Frame.
+    g.setColor(Color.BLACK)
+    g.setStroke(BasicStroke(1.0))
+    g.drawRect(I(left), I(top), I(pw), I(ph))
+
+    # Tick labels.
+    fm = g.getFontMetrics()
+    g.setColor(Color.BLACK)
+    for xt in _axis_ticks(xmin, xmax, _nice_step(xmin, xmax, 6)):
+        s = _tick_str(xt)
+        g.drawString(s, I(X(xt) - fm.stringWidth(s) / 2.0), I(top + ph + 16.0))
+    for yt in _axis_ticks(ylo, yhi, _nice_step(ylo, yhi, 5)):
+        s = _tick_str(yt)
+        g.drawString(s, I(left - fm.stringWidth(s) - 8.0), I(Y(yt) + 4.0))
+
+    # Axis labels.
+    unit = res.time_unit or "s"
+    x_label = "Time (" + unit + ")"
+    y_label = "Normalized intensity"
+    g.drawString(x_label, I(left + pw / 2.0 - fm.stringWidth(x_label) / 2.0),
+                 I(top + ph + 36.0))
+    g.translate(left - 34.0, top + ph / 2.0)
+    g.rotate(-math.pi / 2.0)
+    g.drawString(y_label, I(-fm.stringWidth(y_label) / 2.0), 4)
+    g.rotate(math.pi / 2.0)
+    g.translate(-(left - 34.0), -(top + ph / 2.0))
+
+    # Title.
+    title = "Normalized FRAP: " + res.title
+    g.drawString(title, I(left + pw / 2.0 - fm.stringWidth(title) / 2.0), 18)
+
+    # Measured curve (black line + x markers).
+    pts = []
+    for xt, yv in zip(res.t, res.norm):
+        if not _is_nan(yv):
+            pts.append((xt, yv))
+    if pts:
+        g.setColor(Color.BLACK)
+        g.setStroke(BasicStroke(16.0 / 10.0))
+        path = Path2D.Double()
+        first = True
+        for x, y in pts:
+            px, py = X(x), Y(y)
+            if first:
+                path.moveTo(px, py)
+                first = False
+            else:
+                path.lineTo(px, py)
+        g.draw(path)
+        s = 3
+        g.setStroke(BasicStroke(1.0))
+        for x, y in pts:
+            px, py = X(x), Y(y)
+            g.drawLine(I(px - s), I(py - s), I(px + s), I(py + s))
+            g.drawLine(I(px - s), I(py + s), I(px + s), I(py - s))
+
+    # Fit line (blue).
+    if res.fit_ok and len(res.fit_y) >= 2 and len(res.fit_x) == len(res.fit_y):
+        fpts = []
+        for i in range(len(res.fit_x)):
+            if not _is_nan(res.fit_y[i]):
+                fpts.append((res.fit_x[i], res.fit_y[i]))
+        if fpts:
+            g.setColor(Color.BLUE)
+            g.setStroke(BasicStroke(16.0 / 10.0))
+            fpath = Path2D.Double()
+            first = True
+            for x, y in fpts:
+                px, py = X(x), Y(y)
+                if first:
+                    fpath.moveTo(px, py)
+                    first = False
+                else:
+                    fpath.lineTo(px, py)
+            g.draw(fpath)
+
+class _PlotPanel(JPanel):
+    """Swing panel that renders the FRAP plot with the shared Java2D routine."""
+
+    def __init__(self, res):
+        JPanel.__init__(self)
+        self.res = res
+        self.setBackground(Color.WHITE)
+        self.setOpaque(True)
+        self.setPreferredSize(Dimension(760, 500))
+
+    def paintComponent(self, g):
+        # JPanel.paintComponent is protected and not exposed on the Jython
+        # mirror; fill the background manually instead of calling super.
+        g2 = g.create()
+        try:
+            g2.setColor(self.getBackground())
+            g2.fillRect(0, 0, self.getWidth(), self.getHeight())
+            _draw_plot(g2, self.res, self.getWidth(), self.getHeight())
+        finally:
+            g2.dispose()
+
 # Result container
-# ----------------------------------------------------------------------------
 
 class FrapResult(object):
     def __init__(self):
@@ -185,10 +352,7 @@ class FrapResult(object):
         self.auto_bf = True
         self.model_input = ""
 
-
-# ----------------------------------------------------------------------------
 # Core analysis module
-# ----------------------------------------------------------------------------
 
 class FrapAnalyzer(object):
 
@@ -1177,35 +1341,6 @@ class FrapAnalyzer(object):
             res.last_refit_time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(Date())
         return res
 
-    def build_plot(self, res):
-        x, y = res.t, res.norm
-        ys = [v for v in y if not _is_nan(v)]
-        ymin = min(ys) if ys else 0.0
-        ymax = max(ys) if ys else 1.0
-        if res.fit_y:
-            fy = [v for v in res.fit_y if not _is_nan(v)]
-            if fy:
-                ymin = min(ymin, min(fy))
-                ymax = max(ymax, max(fy))
-        pad = 0.08 * (ymax - ymin) if ymax > ymin else 0.1
-        ylo = ymin - pad if ymin < 0.0 else max(0.0, ymin - pad)
-        yhi = ymax + pad
-        xmax = max(x) if x else 1.0
-
-        plot = Plot("Normalized FRAP: " + res.title,
-                    "Time (" + res.time_unit + ")", "Normalized intensity")
-        plot.setLimits(0, xmax, ylo, yhi)
-        plot.setLineWidth(2)
-        plot.setColor(Color.BLACK)
-        plot.addPoints(x, y, Plot.LINE)
-        plot.addPoints(x, y, PlotWindow.X)
-
-        if res.fit_ok and len(res.fit_y) >= 2 and len(res.fit_x) == len(res.fit_y):
-            plot.setColor(Color.BLUE)
-            plot.setLineWidth(2)
-            plot.addPoints(res.fit_x, res.fit_y, Plot.LINE)
-        return plot.getImagePlus()
-
     def fill_table(self, res):
         rt = ResultsTable()
         t_col = "Time(%s)" % (res.time_unit or "s")
@@ -1317,10 +1452,7 @@ class FrapAnalyzer(object):
         _write(audit_path, [ahead] + arows)
         return curve_path, summary_path, audit_path
 
-
-# ----------------------------------------------------------------------------
 # GUI
-# ----------------------------------------------------------------------------
 
 class _Listener(ActionListener):
     def __init__(self, cb):
@@ -1328,7 +1460,6 @@ class _Listener(ActionListener):
 
     def actionPerformed(self, e):
         self.cb()
-
 
 class _AnalyzeWorker(Thread):
     def __init__(self, gui, params, roi_map, manual_keyframes=None):
@@ -1350,7 +1481,6 @@ class _AnalyzeWorker(Thread):
             self.error = e
         SwingUtilities.invokeLater(_FinishRunnable(self.gui, self.res, self.error))
 
-
 class _FinishRunnable(Runnable):
     def __init__(self, gui, res, error):
         self.gui = gui
@@ -1360,7 +1490,6 @@ class _FinishRunnable(Runnable):
     def run(self):
         self.gui._analyze_done(self.res, self.error)
 
-
 class _PhaseRunnable(Runnable):
     def __init__(self, gui, phase):
         self.gui = gui
@@ -1369,7 +1498,6 @@ class _PhaseRunnable(Runnable):
     def run(self):
         self.gui._apply_phase(self.phase)
 
-
 class _CreditsWatcher(Runnable):
     def __init__(self, analyzer):
         self.analyzer = analyzer
@@ -1377,14 +1505,12 @@ class _CreditsWatcher(Runnable):
     def run(self):
         self.analyzer._credits_loop()
 
-
 class _SliderListener(ChangeListener):
     def __init__(self, cb):
         self.cb = cb
 
     def stateChanged(self, e):
         self.cb()
-
 
 class FrapGui(object):
 
@@ -1396,8 +1522,7 @@ class FrapGui(object):
         self.manual_follow = False
         self.manual_keyframes = {"bleach": [], "ref": [], "bg": []}
         self.dyn_frame = None
-        self.dyn_imp = None
-        self.dyn_canvas = None
+        self.dyn_panel = None
         self.dyn_slider = None
         self.dyn_param = None
         self.dyn_end_label = None
@@ -1406,7 +1531,7 @@ class FrapGui(object):
         self._busy = False
         self.btn_analyze = None
         self.btn_export = None
-        self.btn_export_png = None
+        self.btn_export_figure = None
         self.progress_bar = None
         self.progress_label = None
         self._build()
@@ -1563,15 +1688,15 @@ class FrapGui(object):
         self.btn_analyze.addActionListener(_Listener(self.on_analyze))
         self.btn_export = JButton("Export CSV")
         self.btn_export.addActionListener(_Listener(self.on_export))
-        self.btn_export_png = JButton("Export PNG")
-        self.btn_export_png.addActionListener(_Listener(self.on_export_png))
+        self.btn_export_figure = JButton("Export Figure")
+        self.btn_export_figure.addActionListener(_Listener(self.on_export_figure))
         btnClear = JButton("Clear")
         btnClear.addActionListener(_Listener(self.on_clear))
         btnHelp = JButton("Help")
         btnHelp.addActionListener(_Listener(self.on_help))
         btnPanel.add(self.btn_analyze)
         btnPanel.add(self.btn_export)
-        btnPanel.add(self.btn_export_png)
+        btnPanel.add(self.btn_export_figure)
         btnPanel.add(btnClear)
         btnPanel.add(btnHelp)
 
@@ -1881,8 +2006,8 @@ class FrapGui(object):
             self.btn_analyze.setEnabled(not busy)
         if self.btn_export is not None:
             self.btn_export.setEnabled(not busy)
-        if self.btn_export_png is not None:
-            self.btn_export_png.setEnabled(not busy)
+        if self.btn_export_figure is not None:
+            self.btn_export_figure.setEnabled(not busy)
         self.frame.validate()
         self.frame.repaint()
 
@@ -1982,8 +2107,7 @@ class FrapGui(object):
         self.dyn_frame.getContentPane().add(south, BorderLayout.SOUTH)
         self.dyn_frame.setSize(760, 540)
         self.dyn_frame.setLocationRelativeTo(self.frame)
-        self.dyn_imp = None
-        self.dyn_canvas = None
+        self.dyn_panel = None
         self._refresh_dyn()
         self.dyn_frame.setVisible(True)
 
@@ -2015,17 +2139,11 @@ class FrapGui(object):
 
     def _refresh_dyn(self):
         res = self.result
-        new_imp = self.analyzer.build_plot(res)
-        if self.dyn_canvas is not None:
-            self.center_panel.remove(self.dyn_canvas)
-        if self.dyn_imp is not None and self.dyn_imp is not new_imp:
-            try:
-                self.dyn_imp.close()
-            except Exception:
-                pass
-        self.dyn_imp = new_imp
-        self.dyn_canvas = ImageCanvas(new_imp)
-        self.center_panel.add(self.dyn_canvas, BorderLayout.CENTER)
+        new_panel = _PlotPanel(res)
+        if self.dyn_panel is not None:
+            self.center_panel.remove(self.dyn_panel)
+        self.dyn_panel = new_panel
+        self.center_panel.add(self.dyn_panel, BorderLayout.CENTER)
         self.dyn_param.setText(self._param_line(res))
         if self.dyn_end_label is not None:
             self.dyn_end_label.setText("Fit end frame: %d" % res.fit_end)
@@ -2175,13 +2293,13 @@ class FrapGui(object):
                 JOptionPane.showMessageDialog(self.frame, str(e), "Export error",
                                               JOptionPane.ERROR_MESSAGE)
 
-    def on_export_png(self):
+    def on_export_figure(self):
         if self.result is None:
             JOptionPane.showMessageDialog(self.frame, "Run an analysis first.", "Note",
                                           JOptionPane.INFORMATION_MESSAGE)
             return
-        imp = self.dyn_imp if self.dyn_imp is not None else self.analyzer.build_plot(self.result)
-        default_name = "%s_FRAP_plot.png" % _safe_filename(self.result.title)
+        res = self.result
+        default_name = "%s_FRAP_figure.pdf" % _safe_filename(res.title)
         fc = JFileChooser()
         last = self._last_dir()
         if last is not None:
@@ -2191,16 +2309,81 @@ class FrapGui(object):
             fc.setSelectedFile(File(default_name))
         if fc.showSaveDialog(self.frame) == JFileChooser.APPROVE_OPTION:
             path = fc.getSelectedFile().getAbsolutePath()
-            if not path.lower().endswith(".png"):
-                path = path + ".png"
+            base = _figure_base(path)
+            W, H = 760.0, 500.0
+            scale = 2.0
+            pdf_path = png_path = None
+            fos_pdf = fos_png = None
             try:
-                FileSaver(imp).saveAsPng(path)
-                self._remember_dir(path)
-                JOptionPane.showMessageDialog(self.frame, "Saved:\n" + path,
-                                              "Export complete", JOptionPane.INFORMATION_MESSAGE)
+                # Probe a writable stem through the PDF stream (lock fallback).
+                fos_pdf, pdf_path = _open_export_stream(base + ".pdf")
+                stem = pdf_path[:-4]
+                png_path = stem + ".png"
+
+                # Render the shared plot to a high-resolution buffered image.
+                img = BufferedImage(int(W * scale), int(H * scale),
+                                    BufferedImage.TYPE_INT_RGB)
+                g2 = img.createGraphics()
+                try:
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                                        RenderingHints.VALUE_ANTIALIAS_ON)
+                    g2.scale(scale, scale)
+                    g2.setColor(Color.WHITE)
+                    g2.fillRect(0, 0, int(W), int(H))
+                    _draw_plot(g2, res, W, H)
+                finally:
+                    g2.dispose()
+
+                fos_png = FileOutputStream(png_path)
+                try:
+                    ImageIO.write(img, "png", fos_png)
+                finally:
+                    fos_png.close()
+                    fos_png = None
+
+                # Vector PDF from the same drawing routine.
+                try:
+                    doc = Document(Rectangle(W, H))
+                    writer = PdfWriter.getInstance(doc, fos_pdf)
+                    doc.open()
+                    g = PdfGraphics2D(writer.getDirectContent(), W, H)
+                    try:
+                        g.setColor(Color.WHITE)
+                        g.fillRect(0, 0, int(W), int(H))
+                        _draw_plot(g, res, W, H)
+                    finally:
+                        g.dispose()
+                    doc.close()
+                finally:
+                    fos_pdf.close()
+                    fos_pdf = None
+
+                self._remember_dir(stem)
+                if stem != base:
+                    msg = ("Original file was locked by another program (close it in\n"
+                           "Illustrator/Reader first to keep the original name).\n\n"
+                           "Saved:\n%s\n%s" % (pdf_path, png_path))
+                else:
+                    msg = "Saved:\n%s\n%s" % (pdf_path, png_path)
+                JOptionPane.showMessageDialog(self.frame, msg, "Export complete",
+                                              JOptionPane.INFORMATION_MESSAGE)
             except Exception as e:
-                JOptionPane.showMessageDialog(self.frame, str(e), "Export error",
-                                              JOptionPane.ERROR_MESSAGE)
+                hint = ("Cannot write the figure. The target file may be open in another "
+                        "program (e.g. Illustrator or Adobe Reader). Close that file and "
+                        "export again, or choose a new file name.\n\nDetails: ")
+                JOptionPane.showMessageDialog(self.frame, hint + str(e),
+                                              "Export error", JOptionPane.ERROR_MESSAGE)
+            finally:
+                if fos_pdf is not None:
+                    try:
+                        fos_pdf.close()
+                    except Exception:
+                        pass
+                if fos_png is not None:
+                    try:
+                        fos_png.close()
+                    except Exception:
+                        pass
 
     def on_clear(self):
         if self.dyn_timer is not None:
@@ -2217,94 +2400,33 @@ class FrapGui(object):
 
     def on_help(self):
         manual = "\n".join([
-            "FRAP GUI Analyzer - Usage Manual",
-            "=================================",
-            "",
-            "PIPELINE",
-            "Background subtraction -> pre-bleach normalization -> reference",
-            "correction -> OLS grid fit (single/double exp) -> metrics, curve,",
-            "CSV/PNG export.",
-            "",
-            "QUICK START",
-            "1. Open the FRAP time-lapse stack (2D+t; include pre-bleach, bleach,",
-            "   and recovery frames).",
-            "2. Draw an area ROI with the ImageJ toolbar. In the ROI roles panel:",
-            "   - Assign to Bleach (red, required); Reference (green) and",
-            "     Background (blue) are optional.",
-            "   - Show highlights the ROI; Clear removes it; Reload rescans the",
-            "     RoiManager.",
-            "3. Set parameters: channel, pre-bleach frames, baseline (F0) frames,",
-            "   model, bleach frame (auto/manual), fit end frame, frame interval,",
-            "   optional StackReg.",
-            "4. Click Analyze. If StackReg is enabled, pick the transform in its",
-            "   dialog and click OK.",
-            "5. Inspect the dynamic window; drag the fit-end slider to refit live.",
-            "6. Export CSV (curve / summary / audit) or PNG.",
-            "",
-            "ROI ROLES",
-            "- Bleach: required. The bleached target area (red).",
-            "- Reference: optional. Unbleached region in the same cell, away from",
-            "  the bleach spot; missing -> no reference correction.",
-            "- Background: optional. No-signal background; missing -> background",
-            "  treated as 0.",
-            "Line/point ROIs are rejected; use area ROIs (rectangle / oval /",
-            "freehand).",
-            "",
-            "PARAMETERS",
-            "- Channel: selected channel after multi-channel split.",
-            "- Pre-bleach frames: frames before the bleach frame averaged for the",
-            "  baseline; 0 = all frames before the bleach frame.",
-            "- Baseline frames (F0): frames after the trough averaged for F0.",
-            "- Bleach frame: auto trough detection, or a manual 1-based frame.",
-            "- Fit end frame: last frame included in the fit; blank = suggested",
-            "  plateau end.",
-            "- Frame interval dt (s/frame): metadata by default; a manual entry",
-            "  overrides it. It affects the time axis and k unit only, not the",
-            "  normalized curve shape.",
-            "- StackReg: optional whole-field drift correction; choose the",
-            "  transform in the StackReg dialog.",
-            "",
-            "MODELS",
-            "- Offset plateau: y = c + a(1 - e^-k t), plateau F_inf = a + c.",
-            "- No offset:      y = a(1 - e^-k t),       plateau F_inf = a.",
-            "- Double exp:     y = c + a1(1 - e^-k1 t) + a2(1 - e^-k2 t).",
-            "  Fast/slow fractions are a1/(a1+a2) and a2/(a1+a2).",
-            "",
-            "OUTPUT METRICS",
-            "- k: rate constant; tau = 1/k; t1/2 = ln2/k. k, tau and t1/2 are",
-            "  the same speed expressed differently; report one of tau or t1/2.",
-            "- F_inf: fitted plateau normalized intensity.",
-            "- F0: trough mean after bleach; fixed after the first Analyze and",
-            "  not recomputed on slider refit.",
-            "- Mobile fraction (Recovery %): 100*(F_inf - F0)/(1 - F0). Recovery",
-            "  % is the percent form of mobile fraction; they are one quantity,",
-            "  not two separate metrics.",
-            "- Immobile fraction = 1 - mobile fraction.",
-            "- R2: fit quality; the converged/boundary flag warns when k hits the",
-            "  search edge.",
-            "- Double exp: k1/tau1 fast, k2/tau2 slow, with fast/slow fractions.",
-            "",
-            "EXPORTS",
-            "- ResultsTable: per-frame values.",
-            "- *_curve.csv: per-frame frame, time, I_roi/I_ref/I_bg, B_corr,",
-            "  N_corr, Norm.",
-            "- *_summary.csv: one row per sample with fitted metrics and flags.",
-            "- *_audit.csv: every Analyze run in this session (parameters,",
-            "  metrics, refit count, last refit time).",
-            "- Export PNG: current plot (measured points + fit line).",
-            "",
-            "NOTES / LIMITATIONS",
-            "- The input must be a time-lapse stack. A Z-stack without time is",
-            "  treated as 2D+t and gets a warning; average or project Z before",
-            "  analysis if needed.",
-            "- StackReg corrects global whole-field drift only; it cannot track",
-            "  independently moving objects. For moving targets, follow the ROI",
-            "  per frame outside this tool.",
-            "- The tool does not compute the diffusion coefficient D.",
-            "- Double exp is for visibly biphasic curves; with few frames or",
-            "  similar time constants the fractions may be unstable - check",
-            "  amplitude signs and the boundary flag.",
-            "- If a fit fails, the previous successful result is retained.",
+        "FRAP GUI Analyzer - Help",
+        "",
+        "Pipeline: background subtraction -> pre-bleach normalization -> reference",
+        "correction -> OLS grid fit (single/double exp) -> metrics, curve, CSV/PDF+PNG.",
+        "",
+        "Quick start:",
+        "1. Open the 2D+t FRAP stack (pre-bleach, bleach, recovery frames).",
+        "2. Draw an area ROI; assign Bleach (red, required), Reference (green) and",
+        "   Background (blue) optional in the ROI roles panel.",
+        "3. Set channel, pre-bleach / F0 frames, model, bleach frame, fit end, dt,",
+        "   optional StackReg; click Analyze. Drag the slider to refit live.",
+        "",
+        "ROI roles: Bleach = target area. Reference = unbleached region in the same",
+        "cell (missing -> no reference correction). Background = no-signal area",
+        "(missing -> background treated as 0). Area ROIs only; line/point rejected.",
+        "",
+        "Metrics: k = rate constant, tau = 1/k, t1/2 = ln2/k; F_inf = plateau;",
+        "F0 = trough mean (fixed after first Analyze). Mobile fraction (Recovery %) =",
+        "100*(F_inf-F0)/(1-F0); Recovery % is the percent form of mobile fraction.",
+        "Immobile fraction = 1 - mobile fraction. R2 = fit quality; a boundary hit",
+        "flag means k hit the search edge, review the k range.",
+        "",
+        "Exports: ResultsTable per-frame; *_curve.csv, *_summary.csv, *_audit.csv;",
+        "Export Figure writes a scalable PDF and a high-resolution PNG.",
+        "",
+        "Notes: Z-stack without time is treated as 2D+t (warning). StackReg corrects",
+        "whole-field drift only. The tool does not compute diffusion coefficient D.",
         ])
         area = JTextArea(24, 76)
         area.setEditable(False)
@@ -2380,10 +2502,7 @@ class FrapGui(object):
             lines.append("! " + w)
         t.setText("\n".join(lines))
 
-
-# ----------------------------------------------------------------------------
 # Entry point
-# ----------------------------------------------------------------------------
 
 FrapGui()
-#（注：内容由AI生成）
+# (Note: generated with AI assistance)
