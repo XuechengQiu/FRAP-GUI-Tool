@@ -2173,27 +2173,36 @@ class FrapGui(object):
     CFG_NAME = "FRAP_GUI_Tool.cfg"
 
     def _cfg_file(self):
-        """Config lives next to this script, so it travels with the Fiji folder."""
-        base = None
+        """Config file inside an existing, writable directory; None if unavailable."""
+        candidates = []
         try:
             here = __file__
+            if here:
+                d = File(here).getParentFile()
+                if d is not None:
+                    candidates.append(d)
         except Exception:
-            here = None
-        if here:
+            pass
+        try:
+            p = IJ.getDirectory("plugins")
+            if p:
+                candidates.append(File(p))
+                candidates.append(File(p, "Analyze"))
+        except Exception:
+            pass
+        try:
+            t = IJ.getDirectory("tmp")
+            if t:
+                candidates.append(File(t))
+        except Exception:
+            pass
+        for d in candidates:
             try:
-                base = File(here).getParentFile()
+                if d is not None and d.isDirectory() and d.canWrite():
+                    return File(d, self.CFG_NAME)
             except Exception:
-                base = None
-        if base is None:
-            try:
-                p = IJ.getDirectory("plugins")
-                if p:
-                    base = File(p, "Analyze")
-            except Exception:
-                base = None
-        if base is None:
-            return None
-        return File(base, self.CFG_NAME)
+                continue
+        return None
 
     def _load_cfg(self):
         props = Properties()
