@@ -16,7 +16,7 @@ from com.itextpdf.awt import PdfGraphics2D
 from java.io import File, FileInputStream, FileOutputStream
 from java.util import Date, Properties
 from java.text import SimpleDateFormat
-from java.lang import Thread, Runnable
+from java.lang import Thread, Runnable, System
 from java.awt import Color, BorderLayout, GridLayout, FlowLayout, Dimension, Window
 from java.awt import Checkbox, Container, BasicStroke, Font, RenderingHints
 from java.awt.geom import Path2D
@@ -33,6 +33,10 @@ from java.awt.event import ActionListener
 
 # Export folder: set a fixed path, or r"" to remember last used / image folder.
 DEFAULT_EXPORT_DIR = r""
+
+# Single-instance handle: a stale FRAP window left over from an earlier Run
+# in the same JVM is closed when a new one is created.
+_FRAP_GUI = []
 
 def _is_nan(v):
     if v is None:
@@ -1515,6 +1519,18 @@ class _SliderListener(ChangeListener):
 class FrapGui(object):
 
     def __init__(self):
+        if _FRAP_GUI:
+            try:
+                old = _FRAP_GUI[0]
+                if old.dyn_timer is not None:
+                    old.dyn_timer.stop()
+                if old.dyn_frame is not None:
+                    old.dyn_frame.dispose()
+                if old.frame is not None:
+                    old.frame.dispose()
+            except Exception:
+                pass
+        _FRAP_GUI[:] = [self]
         self.analyzer = FrapAnalyzer()
         self.result = None
         self._current_model = "offset"
@@ -2191,7 +2207,7 @@ class FrapGui(object):
         except Exception:
             pass
         try:
-            t = IJ.getDirectory("tmp")
+            t = System.getProperty("java.io.tmpdir")
             if t:
                 candidates.append(File(t))
         except Exception:
@@ -2217,6 +2233,24 @@ class FrapGui(object):
             except Exception:
                 pass
         return props
+
+    def _prepare_chooser(self, default_name):
+        fc = JFileChooser()
+        fc.setFileSelectionMode(JFileChooser.FILES_ONLY)
+        last = self._last_dir()
+        if last is not None:
+            fc.setCurrentDirectory(last)
+            fc.setSelectedFile(File(last, default_name))
+        else:
+            fc.setSelectedFile(File(default_name))
+        return fc
+
+    @staticmethod
+    def _chosen_path(fc):
+        sel = fc.getSelectedFile()
+        if sel is None:
+            return None
+        return sel.getAbsolutePath()
 
     def _last_dir(self):
         """Default export folder.
@@ -2283,15 +2317,10 @@ class FrapGui(object):
             return
         image_prefix = _safe_filename(self.result.title)
         default_name = "%s_FRAP_curve.csv" % image_prefix
-        fc = JFileChooser()
-        last = self._last_dir()
-        if last is not None:
-            fc.setCurrentDirectory(last)
-            fc.setSelectedFile(File(last, default_name))
-        else:
-            fc.setSelectedFile(File(default_name))
-        if fc.showSaveDialog(self.frame) == JFileChooser.APPROVE_OPTION:
-            path = fc.getSelectedFile().getAbsolutePath()
+        fc = self._prepare_chooser(default_name)
+        rv = fc.showSaveDialog(self.frame)
+        path = self._chosen_path(fc)
+        if rv == JFileChooser.APPROVE_OPTION and path is not None:
             try:
                 cp, sp, ap = self.analyzer.export_csv(self.result, path)
                 self._remember_dir(cp)
@@ -2309,15 +2338,10 @@ class FrapGui(object):
             return
         res = self.result
         default_name = "%s_FRAP_figure.pdf" % _safe_filename(res.title)
-        fc = JFileChooser()
-        last = self._last_dir()
-        if last is not None:
-            fc.setCurrentDirectory(last)
-            fc.setSelectedFile(File(last, default_name))
-        else:
-            fc.setSelectedFile(File(default_name))
-        if fc.showSaveDialog(self.frame) == JFileChooser.APPROVE_OPTION:
-            path = fc.getSelectedFile().getAbsolutePath()
+        fc = self._prepare_chooser(default_name)
+        rv = fc.showSaveDialog(self.frame)
+        path = self._chosen_path(fc)
+        if rv == JFileChooser.APPROVE_OPTION and path is not None:
             base = _figure_base(path)
             W, H = 760.0, 500.0
             scale = 2.0
