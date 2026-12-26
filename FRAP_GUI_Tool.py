@@ -16,7 +16,7 @@ from com.itextpdf.awt import PdfGraphics2D
 from java.io import File, FileInputStream, FileOutputStream
 from java.util import Date, Properties
 from java.text import SimpleDateFormat
-from java.lang import Thread, Runnable, System
+from java.lang import Thread, Runnable, System, Throwable
 from java.awt import Color, BorderLayout, GridLayout, FlowLayout, Dimension, Window
 from java.awt import Checkbox, Container, BasicStroke, Font, RenderingHints
 from java.awt.geom import Path2D
@@ -34,8 +34,7 @@ from java.awt.event import ActionListener
 # Export folder: set a fixed path, or r"" to remember last used / image folder.
 DEFAULT_EXPORT_DIR = r""
 
-# Single-instance handle: a stale FRAP window left over from an earlier Run
-# in the same JVM is closed when a new one is created.
+# Single-instance handle: a stale FRAP window from an earlier Run in this JVM is closed on startup.
 _FRAP_GUI = []
 
 def _is_nan(v):
@@ -79,10 +78,7 @@ def _figure_base(path):
     return path
 
 def _open_export_stream(path):
-    """Open an output stream. If the target is locked by another process
-    (e.g. the figure still open in Illustrator/Reader), fall back to _v2, _v3 ...
-    Returns (FileOutputStream, actual_path). Re-raises the last error if every
-    candidate is unavailable."""
+    """Open an output stream; on lock, fall back to _v2/_v3..., return (stream, path)."""
     base = _figure_base(path)
     if path.lower().endswith(".pdf"):
         ext = ".pdf"
@@ -180,12 +176,10 @@ def _draw_plot(g, res, W, H):
     for yt in _axis_ticks(ylo, yhi, _nice_step(ylo, yhi, 5)):
         g.drawLine(I(left), I(Y(yt)), I(left + pw), I(Y(yt)))
 
-    # Frame.
     g.setColor(Color.BLACK)
     g.setStroke(BasicStroke(1.0))
     g.drawRect(I(left), I(top), I(pw), I(ph))
 
-    # Tick labels.
     fm = g.getFontMetrics()
     g.setColor(Color.BLACK)
     for xt in _axis_ticks(xmin, xmax, _nice_step(xmin, xmax, 6)):
@@ -195,7 +189,6 @@ def _draw_plot(g, res, W, H):
         s = _tick_str(yt)
         g.drawString(s, I(left - fm.stringWidth(s) - 8.0), I(Y(yt) + 4.0))
 
-    # Axis labels.
     unit = res.time_unit or "s"
     x_label = "Time (" + unit + ")"
     y_label = "Normalized intensity"
@@ -207,7 +200,6 @@ def _draw_plot(g, res, W, H):
     g.rotate(math.pi / 2.0)
     g.translate(-(left - 34.0), -(top + ph / 2.0))
 
-    # Title.
     title = "Normalized FRAP: " + res.title
     g.drawString(title, I(left + pw / 2.0 - fm.stringWidth(title) / 2.0), 18)
 
@@ -267,8 +259,7 @@ class _PlotPanel(JPanel):
         self.setPreferredSize(Dimension(760, 500))
 
     def paintComponent(self, g):
-        # JPanel.paintComponent is protected and not exposed on the Jython
-        # mirror; fill the background manually instead of calling super.
+        # JPanel.paintComponent is protected on the Jython mirror; fill the background manually instead of super.
         g2 = g.create()
         try:
             g2.setColor(self.getBackground())
@@ -276,8 +267,6 @@ class _PlotPanel(JPanel):
             _draw_plot(g2, self.res, self.getWidth(), self.getHeight())
         finally:
             g2.dispose()
-
-# Result container
 
 class FrapResult(object):
     def __init__(self):
@@ -297,13 +286,13 @@ class FrapResult(object):
         self.Npre = 0.0
         self.reg_done = False
         self.reg_requested = False
+        self.reg_missing = False
         self.reg_method = ""
         self.nch = 1
         self.nz = 1
         self.nt = 1
         self.minB_frame = None
         self.minB_value = None
-        # per-frame curves
         self.t = []
         self.I_roi = []
         self.I_ref = []
@@ -316,7 +305,6 @@ class FrapResult(object):
         self.roi_w = []
         self.roi_h = []
         self.roi_keyframe = []
-        # fit metrics
         self.params = []
         self.formula = ""
         self.k = None
@@ -333,7 +321,6 @@ class FrapResult(object):
         self.fitter = None
         self.warnings = []
         self.base_warnings = []
-        # engine / multi-start fit detail
         self.engine = "python-ols-grid-v2"
         self.converged = True
         self.fit_coeffs = []
@@ -349,14 +336,11 @@ class FrapResult(object):
         self.suggest_end = None
         self.refit_count = 0
         self.last_refit_time = ""
-        # run snapshot (audit trail)
         self.run_time = ""
         self.pre_frames_input = 0
         self.baseline_input = 1
         self.auto_bf = True
         self.model_input = ""
-
-# Core analysis module
 
 class FrapAnalyzer(object):
 
@@ -368,19 +352,25 @@ class FrapAnalyzer(object):
         self.result = None
         self.audit = []
 
+    @staticmethod
+    def _plugin_available(classname):
+        try:
+            cl = IJ.getClassLoader()
+            if cl is None:
+                return False
+            cl.loadClass(classname)
+            return True
+        except Throwable:
+            return False
+
     # ---- optional drift correction via StackReg ----
     def _register(self, res, imp, phase_cb=None):
-        cl = IJ.getClassLoader()
-        missing = []
-        for cn in ("StackReg_", "TurboReg_"):
-            try:
-                cl.loadClass(cn)
-            except Exception:
-                missing.append(cn)
+        missing = [cn for cn in ("StackReg_", "TurboReg_")
+                   if not self._plugin_available(cn)]
         if missing:
+            res.reg_missing = True
             res.warnings.append(
-                "Registration skipped: plugin(s) not found (%s). Restart Fiji "
-                "after installing StackReg_.jar and TurboReg_.jar."
+                "Registration skipped: plugin(s) not found (%s)."
                 % ", ".join(missing))
             self._emit(phase_cb, "analyze")
             return
@@ -399,12 +389,9 @@ class FrapAnalyzer(object):
                 res.reg_method = "StackReg (method chosen in its dialog)"
             else:
                 res.warnings.append(
-                    "Registration appears NOT applied: the StackReg dialog "
-                    "may have been cancelled, or there was almost no motion "
-                    "to align. Analysis continues on the unregistered stack.")
+                    "Registration not applied (dialog cancelled or no motion); unregistered stack.")
         except Exception as e:
-            res.warnings.append("Registration failed, continue unregistered: "
-                                + str(e))
+            res.warnings.append("Registration failed: " + str(e))
             self._emit(phase_cb, "analyze")
 
     @staticmethod
@@ -514,12 +501,9 @@ class FrapAnalyzer(object):
             n_full = stack.getSize()
             if nz > 1:
                 res.warnings.append(
-                    "Stack has %d Z slices; this tool treats it as a 2D+t "
-                    "stack. Average Z before analysis if needed." % nz)
+                    "Stack has %d Z slices; treated as 2D+t." % nz)
             if nt <= 1 and nch <= 1 and n_full <= 1:
-                raise RuntimeError(
-                    "This is a single 2D image, not a time-lapse stack. "
-                    "Open the FRAP time series (CZI/TIF sequence) first.")
+                raise RuntimeError("Single 2D image, not a time-lapse stack.")
             if n_full < 2:
                 raise RuntimeError("Stack has fewer than 2 frames; not a valid FRAP stack.")
 
@@ -534,9 +518,7 @@ class FrapAnalyzer(object):
             else:
                 dt = 1.0
                 res.dt_source = "default"
-                res.warnings.append(
-                    "Frame interval is 0/missing; using frame index. "
-                    "k unit is per frame.")
+                res.warnings.append("Frame interval missing; using frame index.")
             res.dt = dt
             res.time_unit = cal.getTimeUnit() or "frame"
             res.channel = channel
@@ -567,13 +549,11 @@ class FrapAnalyzer(object):
                 if len(rois) >= 3:
                     roi_bg = rois[2]
             if roi_roi is None:
-                raise RuntimeError("No bleach ROI. Assign it in the ROI panel "
-                                   "(or add it to RoiManager).")
+                raise RuntimeError("No bleach ROI.")
             for r in (roi_roi, roi_ref, roi_bg):
                 if r is not None and r.getType() >= Roi.LINE:
-                    raise RuntimeError("Line/point ROI is not supported. Use an area ROI.")
-            # Reference and background must be different regions, otherwise the
-            # reference correction divides by ~0 and every frame becomes NaN.
+                    raise RuntimeError("Line/point ROI not supported; use an area ROI.")
+            # Ref and background must differ; otherwise reference correction divides by ~0 and all frames become NaN.
             if roi_ref is not None and roi_bg is not None:
                 try:
                     br, bb = roi_ref.getBounds(), roi_bg.getBounds()
@@ -583,8 +563,7 @@ class FrapAnalyzer(object):
                     same = False
                 if same:
                     res.warnings.append(
-                        "Reference ROI and Background ROI are the same region; "
-                        "reference correction disabled.")
+                        "Reference and Background ROI are the same; reference correction disabled.")
                     roi_ref = None
             res.has_ref = roi_ref is not None
             res.has_bg = roi_bg is not None
@@ -595,9 +574,7 @@ class FrapAnalyzer(object):
             fit_end = min(n_full, int(fit_end_override)) if manual_end else n_full
             res.fit_end = fit_end
 
-            # Manual ROI segments: keyframes are 0-based frame indices.
-            # The position recorded at a keyframe stays active until the next
-            # keyframe of the same role. Each role can own its own keyframes.
+            # Manual ROI keyframes are 0-based frame indices; a recorded position stays until the next keyframe of the same role.
             kf_by_role = {}
             if manual_keyframes:
                 if isinstance(manual_keyframes, dict):
@@ -695,8 +672,7 @@ class FrapAnalyzer(object):
             B = [m_roi[i] - m_bg[i] for i in range(n)]
             N = [m_ref[i] - m_bg[i] for i in range(n)]
             if not res.has_ref:
-                # No reference ROI: keep N as zeros, otherwise N would be
-                # (-background) and the N_corr column would look meaningless.
+                # No reference ROI: keep N at zeros; otherwise N becomes -background and N_corr is meaningless.
                 N = [0.0 for i in range(n)]
             res.B, res.N = B, N
 
@@ -704,8 +680,7 @@ class FrapAnalyzer(object):
                 valid_n = [v for v in N if not _is_nan(v)]
                 if (not valid_n) or max(valid_n) <= 0:
                     res.warnings.append(
-                        "Reference ROI is not brighter than the background "
-                        "(ref - bg <= 0); reference correction disabled.")
+                        "Reference ROI not brighter than background; reference correction disabled.")
                     res.has_ref = False
 
             valid = [i for i in range(n) if i >= 1 and i <= n - 3]
@@ -724,22 +699,17 @@ class FrapAnalyzer(object):
             res.minB_value = imin_val
 
             if bf == 0:
-                raise RuntimeError("Bleach frame is frame 1: no pre-bleach frames to normalize.")
+                raise RuntimeError("Bleach frame is frame 1: no pre-bleach frames.")
             if fit_end <= bf + 1:
                 diag = (" Lowest background-corrected ROI mean: frame %d = %.3f."
                         % (res.minB_frame if res.minB_frame is not None else -1,
                            res.minB_value if res.minB_value is not None else float('nan')))
                 if manual_end:
-                    msg = ("Fit end frame %d is not after the bleach frame %d "
-                           "(%d frames total). Enter a fit end frame after frame "
-                           "%d, or leave it blank to use the last frame.%s"
-                           % (fit_end, bf + 1, n_full, bf + 1, diag))
+                    msg = ("Fit end frame %d is not after bleach frame %d "
+                           "(%d total).%s" % (fit_end, bf + 1, n_full, diag))
                 else:
-                    msg = ("No recovery frame after the detected bleach frame %d "
-                           "of %d. Uncheck 'Auto detect bleach frame' and enter "
-                           "the true bleach frame (1-based), or verify that the "
-                           "Bleach ROI points to the bright bleached region, not "
-                           "the reference/background ROI.%s"
+                    msg = ("No recovery frame after bleach frame %d of %d. "
+                           "Check the bleach frame or Bleach ROI.%s"
                            % (bf + 1, n_full, diag))
                 raise RuntimeError(msg)
             res.bf = bf
@@ -752,11 +722,11 @@ class FrapAnalyzer(object):
             res.pre_used = bf - lo
             if pre_frames and pre_frames > res.pre_used:
                 res.warnings.append(
-                    "Requested %d pre-bleach frames; only %d exist before the bleach frame."
+                    "Requested %d pre-bleach frames; only %d exist."
                     % (int(pre_frames), res.pre_used))
             if Bpre <= 0:
                 raise RuntimeError(
-                    "Pre-bleach background-corrected mean <= 0. Check background ROI or image quality.")
+                    "Pre-bleach mean <= 0; check background ROI or image.")
             res.Bpre, res.Npre = Bpre, Npre
 
             norm = []
@@ -764,7 +734,7 @@ class FrapAnalyzer(object):
                 if res.has_ref:
                     if N[i] <= 0:
                         res.warnings.append(
-                            "Frame %d: reference corrected mean <= 0; normalization may be biased."
+                            "Frame %d: reference mean <= 0; normalization biased."
                             % (i + 1))
                         v = float('nan')
                     else:
@@ -781,7 +751,7 @@ class FrapAnalyzer(object):
                 res.F0 = sum(f0_vals) / len(f0_vals)
             else:
                 res.F0 = None
-                res.warnings.append("No valid non-NaN frame in the F0 baseline window; F0 is NA.")
+                res.warnings.append("F0 baseline window empty; F0 NA.")
 
             res.pre_frames_input = pre_frames
             res.baseline_input = baseline
@@ -798,8 +768,7 @@ class FrapAnalyzer(object):
             self.result = res
             return res
         finally:
-            # Sibling channel ImagePlus objects are intentionally left open;
-            # closing them was found to be an unverified memory-cleanup step.
+            # Sibling channel ImagePlus objects are left open on purpose.
             pass
 
     @staticmethod
@@ -1030,8 +999,7 @@ class FrapAnalyzer(object):
             if best is None:
                 return None
 
-            # Local refinement around the coarse best (k1 fast, k2 slow):
-            # 7-point log-spaced sub-grid around each coarse rate.
+            # Local refinement: 7-point log-spaced sub-grid around each coarse rate.
             bk1, bk2 = best[1]
             lo1 = max(kmin * 0.5, bk1 / 2.5)
             hi1 = min(kmax * 2.0, bk1 * 2.5)
@@ -1145,8 +1113,8 @@ class FrapAnalyzer(object):
                 res.tau2 = 1.0 / klist[1] if klist[1] > 0 else None
                 if a1 < 0 or a2 < 0:
                     res.warnings.append(
-                        "Double-exp has negative amplitude (a1=%.3f, a2=%.3f); "
-                        "check noise or model choice." % (a1, a2))
+                        "Double-exp negative amplitude (a1=%.3f, a2=%.3f)."
+                        % (a1, a2))
                 tot = a1 + a2
                 if abs(tot) > 1e-9 and a1 >= 0 and a2 >= 0:
                     res.frac_fast = a1 / tot
@@ -1165,9 +1133,9 @@ class FrapAnalyzer(object):
                 res.tau = 1.0 / res.k
                 res.thalf = math.log(2) / res.k
             else:
-                res.warnings.append("Fit rate constant k <= 0; tau and t1/2 are NA.")
+                res.warnings.append("k <= 0; tau and t1/2 are NA.")
             if boundary:
-                res.warnings.append("Best k hit the search boundary; fit may be unconstrained.")
+                res.warnings.append("Best k hit search boundary; fit may be unconstrained.")
 
             self._mobile(res)
             res.fit_ok = True
@@ -1178,28 +1146,22 @@ class FrapAnalyzer(object):
         if res.F0 is None:
             res.fmobile = None
             res.fimmobile = None
-            res.warnings.append("F0 is NA; mobile fraction cannot be computed.")
+            res.warnings.append("F0 NA; mobile fraction not computed.")
             return
         denom = 1.0 - res.F0
         if abs(denom) < 1e-6:
             res.fmobile = None
-            res.warnings.append("F0 is close to 1; mobile fraction cannot be computed.")
+            res.warnings.append("F0 close to 1; mobile fraction not computed.")
             return
         res.fmobile = (res.plateau - res.F0) / denom
         res.fimmobile = 1.0 - res.fmobile
         if res.fmobile < 0 or res.fmobile > 1:
             res.warnings.append(
-                "Mobile fraction outside [0,1] (%.2f). Review noise or model choice." % res.fmobile)
+                "Mobile fraction outside [0,1] (%.2f)." % res.fmobile)
 
     @classmethod
     def _quick_k(cls, res):
-        """Coarse single-exponential fit on the whole recovery, returns k.
-
-        Model: y(t) = P - A*exp(-k*t), t measured from the bleach frame.
-        For a fixed k the model is linear in (P, A), so a log-spaced grid over
-        k with ordinary least squares for (P, A) is fast and stable.
-        Returns None when the curve does not look like a recovery.
-        """
+        """Coarse single-exp fit over the whole recovery; returns k or None."""
         ts, ys = [], []
         t0 = res.t[res.bf] if res.bf < len(res.t) else 0.0
         for i in range(res.bf, res.n_frames):
@@ -1244,15 +1206,7 @@ class FrapAnalyzer(object):
 
     @classmethod
     def _suggest_end(cls, res):
-        """Frame where the recovery curve has effectively reached its plateau.
-
-        1) Model driven: fit a single exponential to the whole recovery and
-           use t98 = ln(50)/k, i.e. the time to reach 98% of the asymptote.
-           Noise on individual frames cannot disturb this estimate.
-        2) Fallback (curve not exponential, e.g. no clear recovery): smoothed
-           plateau test - from which frame on does the rest of the curve stay
-           within tolerance of the final level.
-        """
+        """Suggested fit end: t98 from a coarse single-exp, else a smoothed plateau test."""
         # ---- 1) model based ----
         k = cls._quick_k(res)
         if k and k > 0:
@@ -1455,8 +1409,6 @@ class FrapAnalyzer(object):
             ]) + "\n")
         _write(audit_path, [ahead] + arows)
         return curve_path, summary_path, audit_path
-
-# GUI
 
 class _Listener(ActionListener):
     def __init__(self, cb):
@@ -1782,15 +1734,13 @@ class FrapGui(object):
         if roi is None:
             JOptionPane.showMessageDialog(
                 self.frame,
-                "Select the %s ROI on the image (move it to the target), then "
-                "click Set pos." % self._roi_tag(role),
+                "Select the %s ROI on the image." % self._roi_tag(role),
                 "Manual ROI", JOptionPane.WARNING_MESSAGE)
             return
         if self.roi_slots.get(role) is None:
             JOptionPane.showMessageDialog(
                 self.frame,
-                "Assign the %s ROI first, so frames before the first manual "
-                "position still have a ROI." % self._roi_tag(role),
+                "Assign the %s ROI first." % self._roi_tag(role),
                 "Manual ROI", JOptionPane.WARNING_MESSAGE)
             return
         frame1 = self._current_frame_1based()
@@ -1876,6 +1826,18 @@ class FrapGui(object):
     def _role_name(self, role):
         return "FRAP_" + self._roi_tag(role)
 
+    def _has_any_roi(self):
+        for v in self.roi_slots.values():
+            if v is not None:
+                return True
+        try:
+            rm = RoiManager.getInstance()
+            if rm is not None and rm.getCount() > 0:
+                return True
+        except Exception:
+            pass
+        return False
+
     def _find_named(self, rm, name):
         if rm is None:
             return None
@@ -1912,7 +1874,7 @@ class FrapGui(object):
         if roi is None:
             JOptionPane.showMessageDialog(
                 self.frame,
-                "Draw an ROI on the active image with the toolbar, then click Assign.",
+                "Draw an ROI first.",
                 "ROI", JOptionPane.WARNING_MESSAGE)
             return
         rm = RoiManager.getInstance()
@@ -2048,6 +2010,11 @@ class FrapGui(object):
                                           "Parameter error",
                                           JOptionPane.ERROR_MESSAGE)
             return
+        if not self._has_any_roi():
+            JOptionPane.showMessageDialog(
+                self.frame, "No ROI selected.",
+                "No ROI", JOptionPane.WARNING_MESSAGE)
+            return
         self._current_model = params[3]
         roi_map = {k: (v["roi"] if v else None)
                    for k, v in self.roi_slots.items()}
@@ -2073,13 +2040,16 @@ class FrapGui(object):
             self.result = res
             self._render(res)
             if res.reg_requested and not res.reg_done:
-                JOptionPane.showMessageDialog(
-                    self.frame,
-                    "Drift correction was requested, but StackReg appears to "
-                    "have left the stack unchanged. Possible reasons: the "
-                    "dialog was cancelled, or there was almost no motion to "
-                    "align. Results are computed on the unregistered stack.",
-                    "Registration not applied", JOptionPane.WARNING_MESSAGE)
+                if getattr(res, "reg_missing", False):
+                    msg = ("StackReg/TurboReg not installed; drift correction "
+                           "skipped. Analysis continues on the unregistered stack.")
+                    title = "StackReg not installed"
+                else:
+                    msg = ("StackReg left the stack unchanged (dialog cancelled "
+                           "or no motion); analyzed on the unregistered stack.")
+                    title = "Registration not applied"
+                JOptionPane.showMessageDialog(self.frame, msg, title,
+                                              JOptionPane.WARNING_MESSAGE)
             self.analyzer.fill_table(res)
             self._open_dynamic(res)
         finally:
@@ -2253,12 +2223,7 @@ class FrapGui(object):
         return sel.getAbsolutePath()
 
     def _last_dir(self):
-        """Default export folder.
-
-        Priority: DEFAULT_EXPORT_DIR (set at the top of this file)
-                  -> last used folder (cfg next to this script)
-                  -> folder of the currently open image.
-        """
+        """Default export folder: DEFAULT_EXPORT_DIR -> last used -> open image folder."""
         try:
             if DEFAULT_EXPORT_DIR and DEFAULT_EXPORT_DIR.strip():
                 f = File(DEFAULT_EXPORT_DIR.strip())
@@ -2393,17 +2358,14 @@ class FrapGui(object):
 
                 self._remember_dir(stem)
                 if stem != base:
-                    msg = ("Original file was locked by another program (close it in\n"
-                           "Illustrator/Reader first to keep the original name).\n\n"
+                    msg = ("Original file locked; saved under another name.\n\n"
                            "Saved:\n%s\n%s" % (pdf_path, png_path))
                 else:
                     msg = "Saved:\n%s\n%s" % (pdf_path, png_path)
                 JOptionPane.showMessageDialog(self.frame, msg, "Export complete",
                                               JOptionPane.INFORMATION_MESSAGE)
             except Exception as e:
-                hint = ("Cannot write the figure. The target file may be open in another "
-                        "program (e.g. Illustrator or Adobe Reader). Close that file and "
-                        "export again, or choose a new file name.\n\nDetails: ")
+                hint = ("Cannot write: file may be open elsewhere. Details: ")
                 JOptionPane.showMessageDialog(self.frame, hint + str(e),
                                               "Export error", JOptionPane.ERROR_MESSAGE)
             finally:
@@ -2451,9 +2413,8 @@ class FrapGui(object):
         "",
         "Metrics: k = rate constant, tau = 1/k, t1/2 = ln2/k; F_inf = plateau;",
         "F0 = trough mean (fixed after first Analyze). Mobile fraction (Recovery %) =",
-        "100*(F_inf-F0)/(1-F0); Recovery % is the percent form of mobile fraction.",
-        "Immobile fraction = 1 - mobile fraction. R2 = fit quality; a boundary hit",
-        "flag means k hit the search edge, review the k range.",
+        "100*(F_inf-F0)/(1-F0); Immobile fraction = 1 - mobile. R2 = fit quality;",
+        "a boundary hit flag means k hit the search edge, review the k range.",
         "",
         "Exports: ResultsTable per-frame; *_curve.csv, *_summary.csv, *_audit.csv;",
         "Export Figure writes a scalable PDF and a high-resolution PNG.",
@@ -2535,7 +2496,4 @@ class FrapGui(object):
             lines.append("! " + w)
         t.setText("\n".join(lines))
 
-# Entry point
-
 FrapGui()
-# (Note: generated with AI assistance)
