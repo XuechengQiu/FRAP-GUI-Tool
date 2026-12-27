@@ -1383,13 +1383,13 @@ class FrapAnalyzer(object):
             _csv_escape(warn),
         ])
         sheader = ("Image,Channel,Frame_interval_s,Time_unit,Bleach_frame,Pre_frames,Fit_end,"
-                   "Model,k_s-1,tau_s,t12_s,Plateau,F0_norm,Mobile_fraction,"
+                   "Model,k_s-1,tau_s,T_half_s,Plateau,F0_norm,Mobile_fraction,"
                    "Recovery_pct,Immobile_fraction,R2,Has_ref,Has_bg,"
                    "Converged,k1,k2,tau1,tau2,Frac_fast,Frac_slow,Warnings\n")
         _write(summary_path, [sheader, srow + "\n"])
 
         ahead = ("Time,Image,Channel,dt,Time_unit,dt_source,Pre_frames,Baseline,Model,Auto_bf,"
-                 "Bleach_frame,Fit_end,Has_ref,Has_bg,k,tau,t12,"
+                 "Bleach_frame,Fit_end,Has_ref,Has_bg,k,tau,T_half,"
                  "Plateau,F0,Mobile,R2,Converged,Refit_count,Last_refit,Warnings\n")
         arows = []
         for r in self.audit:
