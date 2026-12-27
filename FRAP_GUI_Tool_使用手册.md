@@ -13,12 +13,12 @@
 2. **漂白前归一化**（漂白前基线归一化为 1）；
 3. **参照区域校正**（可选，校正整体光漂白/光照漂移）；
 4. **曲线拟合**：单指数（含/不含偏移项）或双指数；
-5. 输出恢复速度、平台、移动组分、R² 等指标，并支持结果表、CSV、PNG 导出与动态截尾重拟。
+5. 输出恢复速度、平台、移动组分、R² 等指标，并支持结果表、CSV、矢量 PDF / 高分辨率 PNG 导出与动态截尾重拟。
 
 **工具不做的事**：
 
 - 不计算扩散系数 **D**；
-- 不自动跟踪独立运动的目标（StackReg 只做整视野全局漂移校正，见 §10.2）；
+- 不自动跟踪独立运动的目标（NCC 按 Bleach ROI 锚定会跟随目标运动，见 §10.2）；
 - 不做多通道合并，仅在选定通道内分析。
 
 ---
@@ -32,7 +32,7 @@
 | Fiji / ImageJ | 1.53c（ImageJ 1.x API） |
 | 脚本语言 | Jython 2.7 |
 | 读取 CZI/TIF 等 | bio-formats（6.5.1） |
-| 漂移校正（可选） | `StackReg_.jar`、`TurboReg_.jar`；缺失时工具仍可运行，仅跳过配准并给出提示 |
+| 漂移对齐（可选） | 内置 NCC 纯平移，Bleach ROI 锚定；无需外部配准插件 |
 
 ### 2.2 放置与启动
 
@@ -52,9 +52,9 @@
 | 区域 | 内容 |
 |---|---|
 | **左上：ROI 角色面板** | Bleach（红，必需）、Reference（绿，可选）、Background（蓝，可选）三行，每行含状态、Assign / Show / Clear / Set pos；下方为 Reload 按钮与手动跟随选项 |
-| **左下：参数区** | 通道、帧间隔、漂白前帧数、拟合端点、F0 基线帧、拟合模型、漂白帧自动/手动、StackReg 校正 |
+| **左下：参数区** | 通道、帧间隔、漂白前帧数、拟合端点、F0 基线帧、拟合模型、漂白帧自动/手动、Drift correction 按钮（NCC） |
 | **右侧：结果文本区** | 只读、可滚动；显示当前结果的模型、公式、各指标、双指数快慢组分、R² 与告警 |
-| **底部：按钮与进度条** | Analyze、Export CSV、Export PNG、Clear、Help；运行时显示进度标签与不确定进度条 |
+| **底部：按钮与进度条** | Analyze、Export CSV、Export Figure、Clear、Help；运行时显示进度标签与不确定进度条。**Clear** 在重置结果与动态曲线窗的同时，一并移除 Bleach/Reference/Background 三个 ROI（含 RoiManager 条目、图像选区与手动关键点） |
 | **动态窗口** | 分析成功后弹出，标题 *FRAP dynamic fit*，内含拟合曲线与“拟合端点”滑块，可拖动实时重拟 |
 
 ---
@@ -65,8 +65,9 @@
 2. **画 ROI**：用 ImageJ 工具栏在图像上画一个**面积 ROI**（矩形 / 椭圆 / 自由手绘）。
 3. **分配角色**：在 ROI 面板点 **Assign** 把当前 ROI 绑定到对应角色；Bleach 必需，Reference、Background 可选。
 4. **设置参数**：选择通道、必要时修改帧间隔；选择拟合模型；确认漂白帧检测方式（默认自动）。
-5. **Analyze**：点击 **Analyze**；若勾选了 StackReg，在其对话框中选择变换方式并点 **OK**。
-6. **查看与导出**：在右侧文本区和动态窗口查看结果；拖动滑块调整拟合端点；最后 **Export CSV** 或 **Export PNG**。
+5. **漂移对齐（可选）**：点击 **Drift correction**，弹窗内设半径 / 参考帧数 / 亮暗极性，点 **Apply** 按 Bleach ROI 外接矩形做 NCC 纯平移对齐并写回当前栈；
+6. **Analyze**：点击 **Analyze** 进入分析。
+7. **查看与导出**：在右侧文本区和动态窗口查看结果；拖动滑块调整拟合端点；最后 **Export CSV** 或 **Export Figure**。
 
 ---
 
@@ -109,7 +110,7 @@
 - 重新 Assign 某角色会使该角色的旧关键点失效（清空）；
 - 导出的曲线 CSV 中含 `roi_x / roi_y / roi_w / roi_h / roi_keyframe`，可核对每帧 ROI 位置与关键点来源。
 
-> 手动跟随只能在关键点之间插值，不能自动追踪目标；目标漂移较大时应在更多帧上补关键点，或先做整视野配准。
+> 手动跟随只能在关键点之间插值，不能自动追踪目标；目标漂移较大时应在更多帧上补关键点，或先做 NCC 漂移对齐。
 
 ---
 
@@ -125,7 +126,7 @@
 | **Fit model** | 拟合模型 | **Offset plateau** | 三选一：Offset plateau / No offset / Double exp（见 §7.7） |
 | **Auto detect bleach frame** | 自动检测漂白帧（谷底） | 勾选 | 取消勾选后启用手动漂白帧输入框 |
 | **Manual bleach frame (1-based)** | 手动指定漂白帧（1 起始） | 2 | 仅在取消自动检测时可用；漂白帧不能是第 1 帧（否则没有漂白前基线） |
-| **Run StackReg on this channel** | 是否在本通道做漂移校正 | 不勾选 | 勾选后弹出 StackReg 对话框，选择变换方式并 OK；工具本身无法感知对话框被取消（见 §10.2） |
+| **Drift correction** 按钮 | 独立触发的 NCC 漂移对齐，弹窗内设半径 / 参考帧数 / 亮暗极性 | 不自动执行 | 以 Bleach ROI 外接矩形为锚点做纯平移归一化互相关，Apply 写回当前栈；锚点支持矩形 / 椭圆 / 自由手绘等面 ROI；锚点对比度不足或像素过少时跳过并告警（见 §10.2） |
 
 ### 帧间隔（dt）的取值顺序
 
@@ -258,22 +259,22 @@ y = c + a1·(1 − e^(−k1·t)) + a2·(1 − e^(−k2·t))
 
 ### 9.3 summary 表主要列
 
-`Image, Channel, Frame_interval_s, Time_unit, Bleach_frame, Pre_frames, Fit_end, Model, k_s-1, tau_s, t12_s, Plateau, F0_norm, Mobile_fraction, Recovery_pct, Immobile_fraction, R2, Registration, Has_ref, Has_bg, Converged, k1, k2, tau1, tau2, Frac_fast, Frac_slow, Warnings`
+`Image, Channel, Frame_interval_s, Time_unit, Bleach_frame, Pre_frames, Fit_end, Model, k_s-1, tau_s, t12_s, Plateau, F0_norm, Mobile_fraction, Recovery_pct, Immobile_fraction, R2, Has_ref, Has_bg, Converged, k1, k2, tau1, tau2, Frac_fast, Frac_slow, Warnings`
 
 - `Mobile_fraction` 为分数（0–1），`Recovery_pct` 为其百分比（0–100）；
-- `Registration / Has_ref / Has_bg` 为 yes/no；`Converged` 为 yes/no；
+- `Has_ref / Has_bg` 为 yes/no；`Converged` 为 yes/no；
 - 双指数相关列在单指数模型下为 NA。
 
 ### 9.4 audit 表主要列
 
-`Time, Image, Channel, dt, Time_unit, dt_source, Pre_frames, Baseline, Model, Auto_bf, Bleach_frame, Fit_end, Registration, Has_ref, Has_bg, k, tau, t12, Plateau, F0, Mobile, R2, Converged, Refit_count, Last_refit, Warnings`
+`Time, Image, Channel, dt, Time_unit, dt_source, Pre_frames, Baseline, Model, Auto_bf, Bleach_frame, Fit_end, Has_ref, Has_bg, k, tau, t12, Plateau, F0, Mobile, R2, Converged, Refit_count, Last_refit, Warnings`
 
 - `dt_source` 标注 `metadata / manual / default`；
 - `Refit_count` 为该结果累计滑块重拟次数，`Last_refit` 为最近一次重拟时间。
 
-### 9.5 PNG 导出
+### 9.5 导出图件（PDF + PNG）
 
-点 **Export PNG** 保存当前拟合曲线图（实测点 + 拟合线），文件名默认 `<图像名>_FRAP_plot.png`；优先使用动态窗口中的当前曲线。
+点 **Export Figure** 同时保存当前拟合曲线图（实测点 + 拟合线）的两份文件，文件名默认 `<图像名>_FRAP_figure.pdf` 与 `<图像名>_FRAP_figure.png`；优先使用动态窗口中的当前曲线。PDF 内线条、文字与坐标网格均为可缩放矢量对象，放大不失真；PNG 为 2× 分辨率（1520×1000）；网格为 50% 透明度的灰色虚线。若目标文件正被 Illustrator/Reader 占用，会自动另存为 `_v2`、`_v3` 等新文件名并提示。
 
 ### 9.6 导出目录配置
 
@@ -294,12 +295,14 @@ y = c + a1·(1 − e^(−k1·t)) + a2·(1 − e^(−k2·t))
 - 纯 **Z 堆叠**没有时间轴时，工具会按 2D+t 处理并给出告警；若确实是 Z 栈，应先平均/投影 Z 后再分析；
 - 多通道图像在 Channel 中选择目标通道。
 
-### 10.2 StackReg 漂移校正的边界
+### 10.2 NCC 漂移对齐的边界
 
-- StackReg 只做**整视野全局**的刚性/仿射类配准；
-- 它**不能分别追踪多个各自独立飘动的目标**；一个视野下多个目标不同步漂移时，全局配准无法同时对齐所有目标；
-- 工具无法从 StackReg 插件读取“取消/失败”状态：若对话框被取消、或几乎没有运动可对齐，栈可能保持不变，工具随后弹出“Registration appears NOT applied”告警，结果按未配准栈计算；
-- 未安装 StackReg/TurboReg 时，工具提示插件缺失并跳过配准，继续分析。
+- 对齐为**纯平移**（无旋转 / 缩放 / 形变），在 ±5 px 内枚举整数位移取归一化互相关主峰；锚点用 Bleach ROI 外接矩形内全像素；
+- 锚定的是 Bleach 目标本身：目标独立运动时对齐会跟随其运动，背景未必被稳住；多个目标不同步漂移时，单锚点无法同时对齐所有目标；
+- ROI 框内若含邻近亮点暂不剔除；若各亮点独立散乱漂移，框内邻居仍可能干扰相关，需结合弱匹配告警复核；
+- 锚点 ROI 支持矩形 / 椭圆 / 自由手绘等面 ROI，按形状轮廓取点；ROI 内对比度不足、像素过少或搜索范围内无对应特征时跳过对齐并告警，结果按未对齐栈计算；
+- 漂白谷底对比度低、相关系数下降属正常；弱相关或主峰 / 次峰间距过小的帧计入 `NCC registration: x/y frames weak/ambiguous` 告警，可回看这些帧是否跳变。
+- 对齐写回沿用原始位深（8/16/32 位），不做强度量程拉伸或归一化，ROI 内原始像素值保持不变；仅移出画面的边缘像素补 0。
 
 ### 10.3 模型选择建议
 
@@ -346,9 +349,9 @@ y = c + a1·(1 − e^(−k1·t)) + a2·(1 − e^(−k2·t))
 | `Best k hit the search boundary; fit may be unconstrained.` | k 命中搜索边界 | 扩大观察窗口/检查噪声；该拟合需谨慎采用 |
 | `F0 is close to 1; mobile fraction cannot be computed.` | F0 接近 1，分母≈0 | 检查漂白程度与 F0 窗口 |
 | `Mobile fraction outside [0,1] ...` | 移动组分越界 | 检查噪声、模型选择或 ROI 选择 |
-| `Registration skipped: plugin(s) not found ...` | 缺 StackReg/TurboReg | 安装插件后重启 Fiji；或接受未配准分析 |
-| `Registration appears NOT applied ...` | 栈可能未被配准 | 确认 StackReg 对话框未被取消、确有运动可对齐 |
-| `Registration failed, continue unregistered ...` | 配准失败 | 按未配准栈结果继续；必要时手动检查栈 |
+| `Registration skipped: anchor has too few pixels / no contrast ...` | 锚点 ROI 内像素过少或无对比度 | 收紧 Bleach ROI 套住明亮目标；排除背景与邻近亮点 |
+| `NCC registration: x/y frames weak/ambiguous ...` | 弱相关或主峰 / 次峰间距过小 | 回看这些帧是否跳变；检查锚点是否跨到邻近相似亮点 |
+| Apply 对齐后仍按未对齐栈分析 | 锚点不足 / 对比度不足 / 弱匹配 | 复核 Bleach ROI；查看结果区 Warnings 中的弱匹配帧 |
 
 ---
 
@@ -394,7 +397,7 @@ FRAP 组间统计通常选：
 | **Immobile fraction** | 固定组分，`1 − Mobile fraction` |
 | **Reference ROI** | 未漂白参照区域，用于校正整体光漂白/光照漂移 |
 | **Background ROI** | 背景区域，用于扣除暗背景 |
-| **StackReg** | Fiji 全局栈配准插件，用于整视野漂移校正 |
+| **NCC 漂移对齐** | 内置纯平移归一化互相关配准，首帧参考、Bleach ROI 锚定 |
 | **审计表（audit）** | 记录本会话每次分析与重拟参数、指标与告警的 CSV |
 | **Converged** | 拟合是否收敛（未命中搜索边界） |
 
