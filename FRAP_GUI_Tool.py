@@ -16,25 +16,28 @@ from com.itextpdf.awt import PdfGraphics2D
 from java.io import File, FileInputStream, FileOutputStream
 from java.util import Date, Properties
 from java.text import SimpleDateFormat
-from java.lang import Thread, Runnable, System, Throwable
-from java.awt import Color, BorderLayout, GridLayout, FlowLayout, Dimension, Window
-from java.awt import Checkbox, Container, BasicStroke, Font, RenderingHints
+from java.lang import Thread, Runnable, System
+from java.awt import Color, BorderLayout, GridLayout, FlowLayout, Dimension
+from java.awt import BasicStroke, Font, RenderingHints
 from java.awt.geom import Path2D
 from java.awt.image import BufferedImage
 from javax.imageio import ImageIO
-from javax.swing import (JFrame, JPanel, JLabel, JTextField, JButton, JComboBox,
-                         JCheckBox, JRadioButton, ButtonGroup, JTextArea,
-                         JFileChooser, JOptionPane, JSpinner, JScrollPane,
-                         JSlider, SpinnerNumberModel, BorderFactory, JProgressBar,
-                         Timer)
+from javax.swing import (JFrame, JDialog, JPanel, JLabel, JTextField, JButton,
+                         JComboBox, JCheckBox, JRadioButton, ButtonGroup,
+                         JTextArea, JFileChooser, JOptionPane, JSpinner,
+                         JScrollPane, JSlider, SpinnerNumberModel, BorderFactory,
+                         JProgressBar, Timer)
 from javax.swing import SwingUtilities
 from javax.swing.event import ChangeListener
-from java.awt.event import ActionListener
+from java.awt.event import ActionListener, WindowAdapter
 
-# Export folder: set a fixed path, or r"" to remember last used / image folder.
 DEFAULT_EXPORT_DIR = r""
 
-# Single-instance handle: a stale FRAP window from an earlier Run in this JVM is closed on startup.
+NCC_REG_RADIUS = 5          # max searched shift, pixels, each direction
+NCC_REG_REF_FRAMES = 1      # pre-bleach frames averaged as reference
+NCC_REG_NCC_MIN = 0.30      # below -> weak match flag
+NCC_REG_MARGIN_MIN = 0.10   # peak1-peak2 below -> ambiguous flag
+
 _FRAP_GUI = []
 
 def _is_nan(v):
@@ -96,8 +99,6 @@ def _open_export_stream(path):
         except Exception as e:
             last_err = e
     raise last_err
-
-# Self-drawn Java2D plot (used for both on-screen preview and vector PDF)
 
 def _nice_step(lo, hi, target=5):
     if hi <= lo:
@@ -164,7 +165,6 @@ def _draw_plot(g, res, W, H):
     g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
                        RenderingHints.VALUE_ANTIALIAS_ON)
 
-    # Grid: dashed, 50% opaque gray.
     grid_color = Color(0x99, 0x99, 0x99, 128)
     grid_stroke = BasicStroke(1.0, BasicStroke.CAP_BUTT,
                               BasicStroke.JOIN_MITER, 10.0,
@@ -203,7 +203,6 @@ def _draw_plot(g, res, W, H):
     title = "Normalized FRAP: " + res.title
     g.drawString(title, I(left + pw / 2.0 - fm.stringWidth(title) / 2.0), 18)
 
-    # Measured curve (black line + x markers).
     pts = []
     for xt, yv in zip(res.t, res.norm):
         if not _is_nan(yv):
@@ -228,7 +227,6 @@ def _draw_plot(g, res, W, H):
             g.drawLine(I(px - s), I(py - s), I(px + s), I(py + s))
             g.drawLine(I(px - s), I(py + s), I(px + s), I(py - s))
 
-    # Fit line (blue).
     if res.fit_ok and len(res.fit_y) >= 2 and len(res.fit_x) == len(res.fit_y):
         fpts = []
         for i in range(len(res.fit_x)):
@@ -259,7 +257,6 @@ class _PlotPanel(JPanel):
         self.setPreferredSize(Dimension(760, 500))
 
     def paintComponent(self, g):
-        # JPanel.paintComponent is protected on the Jython mirror; fill the background manually instead of super.
         g2 = g.create()
         try:
             g2.setColor(self.getBackground())
@@ -279,15 +276,16 @@ class FrapResult(object):
         self.bf = 0                 # 0-based bleach frame
         self.pre_used = 0           # pre-bleach frames actually averaged
         self.fit_end = 0            # 0-based exclusive end frame used for fit
-        self.model = "offset"
+        self.model = "double"
         self.has_ref = False
         self.has_bg = False
         self.Bpre = 0.0
         self.Npre = 0.0
         self.reg_done = False
-        self.reg_requested = False
-        self.reg_missing = False
-        self.reg_method = ""
+        self.reg_frames = 0
+        self.reg_flagged = 0
+        self.reg_max_dx = 0
+        self.reg_max_dy = 0
         self.nch = 1
         self.nz = 1
         self.nt = 1
@@ -353,46 +351,136 @@ class FrapAnalyzer(object):
         self.audit = []
 
     @staticmethod
-    def _plugin_available(classname):
-        try:
-            cl = IJ.getClassLoader()
-            if cl is None:
-                return False
-            cl.loadClass(classname)
-            return True
-        except Throwable:
-            return False
+    def _mean_std(vals):
+        n = len(vals)
+        m = sum(vals) / n
+        var = sum((v - m) * (v - m) for v in vals) / n
+        return m, math.sqrt(var)
 
-    # ---- optional drift correction via StackReg ----
-    def _register(self, res, imp, phase_cb=None):
-        missing = [cn for cn in ("StackReg_", "TurboReg_")
-                   if not self._plugin_available(cn)]
-        if missing:
-            res.reg_missing = True
+    def _register_ncc(self, res, imp, anchor_roi, phase_cb=None, opts=None):
+        opts = opts or {}
+        r = int(opts.get("radius", NCC_REG_RADIUS))
+        ref_frames = int(opts.get("ref", NCC_REG_REF_FRAMES))
+        pol = str(opts.get("pol", "bright"))
+        sign = -1.0 if pol == "dark" else 1.0
+
+        w = imp.getWidth()
+        h = imp.getHeight()
+        st = imp.getImageStack()
+        n = st.getSize()
+        res.reg_frames = n
+        res.reg_flagged = 0
+        res.reg_max_dx = 0
+        res.reg_max_dy = 0
+        dmin, dmax = imp.getDisplayRangeMin(), imp.getDisplayRangeMax()
+        if imp.getNChannels() > 1:
             res.warnings.append(
-                "Registration skipped: plugin(s) not found (%s)."
-                % ", ".join(missing))
+                "Registration skipped: multi-channel stack; align a single-channel image.")
             self._emit(phase_cb, "analyze")
             return
-        before = self._fingerprint(imp)
-        try:
-            imp.setSlice(1)
-            imp.show()
-            IJ.selectWindow(imp.getTitle())
-            self._start_credits_watcher()
-            self._emit(phase_cb, "registration")
-            IJ.runPlugIn("StackReg_", "")
+        if n < 2:
+            res.warnings.append("Registration skipped: fewer than 2 frames.")
             self._emit(phase_cb, "analyze")
-            after = self._fingerprint(imp)
-            if self._sig_changed(before, after):
-                res.reg_done = True
-                res.reg_method = "StackReg (method chosen in its dialog)"
-            else:
-                res.warnings.append(
-                    "Registration not applied (dialog cancelled or no motion); unregistered stack.")
-        except Exception as e:
-            res.warnings.append("Registration failed: " + str(e))
+            return
+
+        pts = []
+        if anchor_roi is not None and anchor_roi.isArea():
+            b = anchor_roi.getBounds()
+            for y in range(b.y, b.y + b.height):
+                for x in range(b.x, b.x + b.width):
+                    if 0 <= x < w and 0 <= y < h:
+                        pts.append((x, y))
+        if len(pts) < 3:
+            for y in range(r, h - r):
+                for x in range(r, w - r):
+                    pts.append((x, y))
+        if len(pts) < 3:
+            res.warnings.append("Registration skipped: anchor has too few pixels.")
             self._emit(phase_cb, "analyze")
+            return
+
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        rx0 = max(0, x0 - r)
+        ry0 = max(0, y0 - r)
+        rx1 = min(w, x1 + 1 + r)
+        ry1 = min(h, y1 + 1 + r)
+        frames = []
+        for s in range(1, n + 1):
+            ip = st.getProcessor(s)
+            rows = []
+            for y in range(ry0, ry1):
+                rows.append([ip.getf(x, y) for x in range(rx0, rx1)])
+            frames.append(rows)
+
+        ref = [0.0] * len(pts)
+        k = min(ref_frames, n)
+        for f in range(k):
+            for i, (x, y) in enumerate(pts):
+                ref[i] += sign * frames[f][y - ry0][x - rx0] / k
+        ma, sa = self._mean_std(ref)
+        if sa < 1e-9:
+            res.warnings.append("Registration skipped: anchor has no contrast.")
+            self._emit(phase_cb, "analyze")
+            return
+        npts = len(pts)
+
+        def score(dx, dy, fr):
+            sB = 0.0
+            sB2 = 0.0
+            sAB = 0.0
+            i = 0
+            for x, y in pts:
+                xx, yy = x + dx, y + dy
+                if xx < 0 or xx >= w or yy < 0 or yy >= h:
+                    return -1.0
+                b = sign * fr[yy - ry0][xx - rx0]
+                sB += b
+                sB2 += b * b
+                sAB += ref[i] * b
+                i += 1
+            mb = sB / npts
+            sb2 = sB2 / npts - mb * mb
+            if sb2 < 1e-18:
+                return -1.0
+            sb = math.sqrt(sb2)
+            cov = sAB / npts - ma * mb
+            return cov / (sa * sb)
+
+        shifts = []
+        flagged = 0
+        for f in range(n):
+            fr = frames[f]
+            best, bdx, bdy = -2.0, 0, 0
+            second = -2.0
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    sc = score(dx, dy, fr)
+                    if sc > best:
+                        second = best
+                        best, bdx, bdy = sc, dx, dy
+                    elif sc > second:
+                        second = sc
+            margin = best - second
+            if best < NCC_REG_NCC_MIN or margin < NCC_REG_MARGIN_MIN:
+                flagged += 1
+            shifts.append((bdx, bdy))
+
+        for f in range(n):
+            bdx, bdy = shifts[f]
+            res.reg_max_dx = max(res.reg_max_dx, abs(bdx))
+            res.reg_max_dy = max(res.reg_max_dy, abs(bdy))
+            st.getProcessor(f + 1).translate(-bdx, -bdy)
+        imp.setDisplayRange(dmin, dmax)
+
+        res.reg_done = True
+        res.reg_flagged = flagged
+        if flagged:
+            res.warnings.append(
+                "NCC registration: %d/%d frames weak/ambiguous; review anchor."
+                % (flagged, n))
+        self._emit(phase_cb, "analyze")
 
     @staticmethod
     def _emit(cb, phase):
@@ -403,82 +491,8 @@ class FrapAnalyzer(object):
         except Exception:
             pass
 
-    def _fingerprint(self, imp):
-        st = imp.getImageStack()
-        w = imp.getWidth()
-        h = imp.getHeight()
-        n = st.getSize()
-        stride = max(1, int(round(math.sqrt(float(w * h)) / 48.0)))
-        frame_step = max(1, n // 12) if n > 24 else 1
-        sig = []
-        for s in range(1, n + 1, frame_step):
-            ip = st.getProcessor(s)
-            px = ip.getPixels()
-            row = []
-            for y in range(0, h, stride):
-                base = y * w
-                for x in range(0, w, stride):
-                    row.append(float(px[base + x]))
-            sig.append((s, row))
-        return sig
-
-    def _sig_changed(self, before, after):
-        if len(before) != len(after):
-            return True
-        diff = 0.0
-        cnt = 0
-        for (sb, b_s), (sa, a_s) in zip(before, after):
-            if sb != sa or len(b_s) != len(a_s):
-                return True
-            for b, a in zip(b_s, a_s):
-                if _is_nan(b) or _is_nan(a):
-                    continue
-                diff += abs(a - b)
-                cnt += 1
-        if cnt == 0:
-            return False
-        return (diff / cnt) > 1e-3
-
-    def _start_credits_watcher(self):
-        t = Thread(_CreditsWatcher(self))
-        t.setDaemon(True)
-        t.start()
-
-    def _credits_loop(self):
-        for _ in range(300):
-            try:
-                for w in Window.getWindows():
-                    if str(w.getTitle()) == "StackReg" and w.isVisible():
-                        cb = self._find_credits(w)
-                        if cb is not None:
-                            parent = cb.getParent()
-                            try:
-                                if parent is not None:
-                                    parent.remove(cb)
-                                    parent.validate()
-                                else:
-                                    cb.setVisible(False)
-                            except Exception:
-                                cb.setVisible(False)
-                            return
-            except Exception:
-                pass
-            Thread.sleep(100)
-
-    def _find_credits(self, comp):
-        if isinstance(comp, Checkbox):
-            if str(comp.getLabel()) == "Credits":
-                return comp
-        if isinstance(comp, Container):
-            for c in comp.getComponents():
-                r = self._find_credits(c)
-                if r is not None:
-                    return r
-        return None
-
-    # ---- main pipeline ----
     def run(self, channel, dt_override, baseline, model, auto_bf, manual_bf,
-            pre_frames, fit_end_override, do_reg, roi_map=None, phase_cb=None,
+            pre_frames, fit_end_override, roi_map=None, phase_cb=None,
             manual_keyframes=None):
         res = FrapResult()
 
@@ -523,17 +537,8 @@ class FrapAnalyzer(object):
             res.time_unit = cal.getTimeUnit() or "frame"
             res.channel = channel
 
-            if do_reg:
-                res.reg_requested = True
-                self._register(res, imp, phase_cb)
-                stack = imp.getImageStack()
-                n_full = stack.getSize()
-            else:
-                self._emit(phase_cb, "analyze")
-
             rm = RoiManager.getInstance()
-            rois = rm.getRoisAsArray() if rm is not None else []
-            rois = list(rois) if rois is not None else []
+            rois = list(rm.getRoisAsArray() or []) if rm is not None else []
 
             roi_map = roi_map or {}
             roi_roi = roi_map.get("bleach")
@@ -541,19 +546,19 @@ class FrapAnalyzer(object):
             roi_bg = roi_map.get("bg")
             any_mapped = any(r is not None for r in (roi_roi, roi_ref, roi_bg))
             if not any_mapped:
-                # Nothing assigned in the panel: fall back to RoiManager order.
                 if len(rois) >= 1:
                     roi_roi = rois[0]
                 if len(rois) >= 2:
                     roi_ref = rois[1]
                 if len(rois) >= 3:
                     roi_bg = rois[2]
+
+            self._emit(phase_cb, "analyze")
             if roi_roi is None:
                 raise RuntimeError("No bleach ROI.")
             for r in (roi_roi, roi_ref, roi_bg):
                 if r is not None and r.getType() >= Roi.LINE:
                     raise RuntimeError("Line/point ROI not supported; use an area ROI.")
-            # Ref and background must differ; otherwise reference correction divides by ~0 and all frames become NaN.
             if roi_ref is not None and roi_bg is not None:
                 try:
                     br, bb = roi_ref.getBounds(), roi_bg.getBounds()
@@ -574,7 +579,6 @@ class FrapAnalyzer(object):
             fit_end = min(n_full, int(fit_end_override)) if manual_end else n_full
             res.fit_end = fit_end
 
-            # Manual ROI keyframes are 0-based frame indices; a recorded position stays until the next keyframe of the same role.
             kf_by_role = {}
             if manual_keyframes:
                 if isinstance(manual_keyframes, dict):
@@ -672,7 +676,6 @@ class FrapAnalyzer(object):
             B = [m_roi[i] - m_bg[i] for i in range(n)]
             N = [m_ref[i] - m_bg[i] for i in range(n)]
             if not res.has_ref:
-                # No reference ROI: keep N at zeros; otherwise N becomes -background and N_corr is meaningless.
                 N = [0.0 for i in range(n)]
             res.B, res.N = B, N
 
@@ -768,8 +771,14 @@ class FrapAnalyzer(object):
             self.result = res
             return res
         finally:
-            # Sibling channel ImagePlus objects are left open on purpose.
-            pass
+            if split_imps is not None:
+                for ch_imp in split_imps:
+                    if ch_imp is not None and ch_imp is not src_imp:
+                        try:
+                            ch_imp.changes = False
+                            ch_imp.close()
+                        except Exception:
+                            pass
 
     @staticmethod
     def _detect_trough(B, pool):
@@ -789,16 +798,18 @@ class FrapAnalyzer(object):
             return best
         return min(pool, key=lambda i: B[i])
 
-    @staticmethod
-    def _ols(X, y):
-        p = len(X[0])
+    def _ols_cols(self, cols, y):
+        p = len(cols)
+        n = len(y)
         XtX = [[0.0] * p for _ in range(p)]
         Xty = [0.0] * p
-        for xi, yi in zip(X, y):
+        for r in range(n):
+            yi = y[r]
             for a in range(p):
-                Xty[a] += xi[a] * yi
+                ca = cols[a][r]
+                Xty[a] += ca * yi
                 for b in range(p):
-                    XtX[a][b] += xi[a] * xi[b]
+                    XtX[a][b] += ca * cols[b][r]
         A = [XtX[i][:] + [Xty[i]] for i in range(p)]
         for col in range(p):
             piv, best = col, abs(A[col][col])
@@ -828,6 +839,18 @@ class FrapAnalyzer(object):
         if model == "nooffset":
             return [u]
         return [u, 1.0]
+
+    @staticmethod
+    def _uvecs(model, klist, xf):
+        if model == "double":
+            k1, k2 = klist
+            return ([1.0 - math.exp(-k1 * x) for x in xf],
+                    [1.0 - math.exp(-k2 * x) for x in xf],
+                    [1.0] * len(xf))
+        u = [1.0 - math.exp(-klist[0] * x) for x in xf]
+        if model == "nooffset":
+            return (u,)
+        return (u, [1.0] * len(xf))
 
     @staticmethod
     def _sse_from_u(coef, u_vecs, yf):
@@ -962,7 +985,6 @@ class FrapAnalyzer(object):
                 return float(v)
         return None
 
-    # ---- fitting (OLS grid + cached exp + local refinement) ----
     def _reset_fit(self, res):
         res.params = []
         res.formula = ""
@@ -989,8 +1011,7 @@ class FrapAnalyzer(object):
                 for i1 in range(i2, len(grid)):
                     k1 = grid[i1]
                     u1 = u_cache[k1]
-                    X = [[u1[r], u2[r], 1.0] for r in range(len(xf))]
-                    coef = self._ols(X, yf)
+                    coef = self._ols_cols((u1, u2, ones), yf)
                     if coef is None:
                         continue
                     s = self._sse_from_u(coef, (u1, u2, ones), yf)
@@ -999,7 +1020,6 @@ class FrapAnalyzer(object):
             if best is None:
                 return None
 
-            # Local refinement: 7-point log-spaced sub-grid around each coarse rate.
             bk1, bk2 = best[1]
             lo1 = max(kmin * 0.5, bk1 / 2.5)
             hi1 = min(kmax * 2.0, bk1 * 2.5)
@@ -1010,16 +1030,14 @@ class FrapAnalyzer(object):
             sub2 = [math.exp(math.log(lo2) + (math.log(hi2) - math.log(lo2)) * j / 6.0)
                     for j in range(7)]
             for k2 in sub2:
-                u2 = [1.0 - math.exp(-k2 * x) for x in xf]
                 for k1 in sub1:
                     if k1 < k2:
                         continue
-                    u1 = [1.0 - math.exp(-k1 * x) for x in xf]
-                    X = [[u1[r], u2[r], 1.0] for r in range(len(xf))]
-                    coef = self._ols(X, yf)
+                    vecs = FrapAnalyzer._uvecs("double", [k1, k2], xf)
+                    coef = self._ols_cols(vecs, yf)
                     if coef is None:
                         continue
-                    s = self._sse_from_u(coef, (u1, u2, ones), yf)
+                    s = self._sse_from_u(coef, vecs, yf)
                     if s < best[2]:
                         best = (coef, [k1, k2], s)
 
@@ -1028,17 +1046,10 @@ class FrapAnalyzer(object):
             return best[0], best[1], best[2], boundary
 
         grid, kmin, kmax = self._k_grid(xmax, xmin, n=self.SINGLE_GRID_N)
-        ones = [1.0] * len(xf)
         best = None
         for k in grid:
-            u = [1.0 - math.exp(-k * x) for x in xf]
-            if model == "nooffset":
-                X = [[v] for v in u]
-                vecs = (u,)
-            else:
-                X = [[v, 1.0] for v in u]
-                vecs = (u, ones)
-            coef = self._ols(X, yf)
+            vecs = FrapAnalyzer._uvecs(model, [k], xf)
+            coef = self._ols_cols(vecs, yf)
             if coef is None:
                 continue
             s = self._sse_from_u(coef, vecs, yf)
@@ -1052,14 +1063,8 @@ class FrapAnalyzer(object):
         fine = [math.exp(math.log(lo) + (math.log(hi) - math.log(lo)) * i / 19.0)
                 for i in range(20)]
         for k in fine:
-            u = [1.0 - math.exp(-k * x) for x in xf]
-            if model == "nooffset":
-                X = [[v] for v in u]
-                vecs = (u,)
-            else:
-                X = [[v, 1.0] for v in u]
-                vecs = (u, ones)
-            coef = self._ols(X, yf)
+            vecs = FrapAnalyzer._uvecs(model, [k], xf)
+            coef = self._ols_cols(vecs, yf)
             if coef is None:
                 continue
             s = self._sse_from_u(coef, vecs, yf)
@@ -1099,7 +1104,8 @@ class FrapAnalyzer(object):
             res.fit_x = list(xf)
             res.fit_y = [self._eval_model(coef, model, klist, x) for x in xf]
 
-            sst = sum((y - sum(yf) / len(yf)) ** 2 for y in yf)
+            my = sum(yf) / len(yf)
+            sst = sum((y - my) ** 2 for y in yf)
             res.r2 = 1.0 - sse / sst if sst > 1e-12 else None
             res.converged = not boundary
 
@@ -1174,7 +1180,8 @@ class FrapAnalyzer(object):
             return None
         nn = float(m)
         sy = sum(ys)
-        var = sum((v - sy / nn) ** 2 for v in ys)
+        my = sy / nn
+        var = sum((v - my) ** 2 for v in ys)
         if var <= 0:
             return None
         kmin, kmax, steps = 1e-4, 5.0, 48
@@ -1207,7 +1214,6 @@ class FrapAnalyzer(object):
     @classmethod
     def _suggest_end(cls, res):
         """Suggested fit end: t98 from a coarse single-exp, else a smoothed plateau test."""
-        # ---- 1) model based ----
         k = cls._quick_k(res)
         if k and k > 0:
             dt = res.dt if res.dt and res.dt > 0 else 1.0
@@ -1217,7 +1223,6 @@ class FrapAnalyzer(object):
                 return res.n_frames      # not plateaued yet within the movie
             return max(res.bf + 3, end)
 
-        # ---- 2) fallback: smoothed plateau test ----
         ys = [res.norm[i] for i in range(res.bf, res.n_frames)
               if not _is_nan(res.norm[i])]
         m = len(ys)
@@ -1254,7 +1259,7 @@ class FrapAnalyzer(object):
             "pre_frames": res.pre_frames_input, "baseline": res.baseline_input,
             "model": res.model_input, "auto_bf": res.auto_bf,
             "bleach_frame": res.bf + 1, "fit_end": res.fit_end,
-            "reg": res.reg_done, "has_ref": res.has_ref, "has_bg": res.has_bg,
+            "has_ref": res.has_ref, "has_bg": res.has_bg,
             "k": res.k, "tau": res.tau, "t12": res.thalf, "plateau": res.plateau,
             "F0": res.F0, "mobile": res.fmobile, "r2": res.r2,
             "converged": res.converged, "refit_count": res.refit_count,
@@ -1266,26 +1271,18 @@ class FrapAnalyzer(object):
     _FIT_FIELDS = ("k", "tau", "thalf", "plateau", "fmobile", "fimmobile", "r2",
                    "fit_ok", "k1", "k2", "tau1", "tau2", "amp1", "amp2",
                    "frac_fast", "frac_slow", "fit_coeffs", "fit_klist",
-                   "converged", "formula")
+                   "converged", "formula", "fit_x", "fit_y", "params", "fit_end")
 
     def _snapshot(self, res):
         snap = {}
         for f in self._FIT_FIELDS:
             v = getattr(res, f)
             snap[f] = list(v) if isinstance(v, list) else v
-        snap["fit_x"] = list(res.fit_x)
-        snap["fit_y"] = list(res.fit_y)
-        snap["params"] = list(res.params)
-        snap["fit_end"] = res.fit_end
         return snap
 
     def _restore(self, res, snap):
         for f in self._FIT_FIELDS:
             setattr(res, f, snap[f])
-        res.fit_x = list(snap["fit_x"])
-        res.fit_y = list(snap["fit_y"])
-        res.params = list(snap["params"])
-        res.fit_end = snap["fit_end"]
 
     def refit(self, res, end_frame, model):
         end_frame = max(res.bf + 3, min(res.n_frames, int(end_frame)))
@@ -1333,6 +1330,12 @@ class FrapAnalyzer(object):
                 return "NA"
             return fmt % v
 
+        def _row(arr, i, fmt):
+            return _num(arr[i], fmt) if i < len(arr) else "NA"
+
+        def _yn(v):
+            return "yes" if v else "no"
+
         unit = res.time_unit or "s"
         lines = ["Frame,Time(%s),I_roi,I_ref,I_bg,B_corr,N_corr,Norm,roi_x,roi_y,roi_w,roi_h,roi_keyframe\n" % unit]
         for i in range(res.n_frames):
@@ -1346,10 +1349,10 @@ class FrapAnalyzer(object):
                 _num(res.B[i], "%.4f"),
                 _num(res.N[i], "%.4f"),
                 _num(res.norm[i], "%.4f"),
-                _num(res.roi_x[i], "%.3f") if i < len(res.roi_x) else "NA",
-                _num(res.roi_y[i], "%.3f") if i < len(res.roi_y) else "NA",
-                _num(res.roi_w[i], "%.3f") if i < len(res.roi_w) else "NA",
-                _num(res.roi_h[i], "%.3f") if i < len(res.roi_h) else "NA",
+                _row(res.roi_x, i, "%.3f"),
+                _row(res.roi_y, i, "%.3f"),
+                _row(res.roi_w, i, "%.3f"),
+                _row(res.roi_h, i, "%.3f"),
                 str(key),
             ))
 
@@ -1372,9 +1375,8 @@ class FrapAnalyzer(object):
             _num(res.plateau, "%.6g"), _num(res.F0, "%.6g"),
             _num(res.fmobile, "%.6g"), _num(recovery, "%.6g"),
             _num(res.fimmobile, "%.6g"), _num(res.r2, "%.6g"),
-            "yes" if res.reg_done else "no",
-            "yes" if res.has_ref else "no", "yes" if res.has_bg else "no",
-            "yes" if res.converged else "no",
+            _yn(res.has_ref), _yn(res.has_bg),
+            _yn(res.converged),
             _num(res.k1, "%.6g"), _num(res.k2, "%.6g"),
             _num(res.tau1, "%.6g"), _num(res.tau2, "%.6g"),
             _num(res.frac_fast, "%.6g"), _num(res.frac_slow, "%.6g"),
@@ -1382,12 +1384,12 @@ class FrapAnalyzer(object):
         ])
         sheader = ("Image,Channel,Frame_interval_s,Time_unit,Bleach_frame,Pre_frames,Fit_end,"
                    "Model,k_s-1,tau_s,t12_s,Plateau,F0_norm,Mobile_fraction,"
-                   "Recovery_pct,Immobile_fraction,R2,Registration,Has_ref,Has_bg,"
+                   "Recovery_pct,Immobile_fraction,R2,Has_ref,Has_bg,"
                    "Converged,k1,k2,tau1,tau2,Frac_fast,Frac_slow,Warnings\n")
         _write(summary_path, [sheader, srow + "\n"])
 
         ahead = ("Time,Image,Channel,dt,Time_unit,dt_source,Pre_frames,Baseline,Model,Auto_bf,"
-                 "Bleach_frame,Fit_end,Registration,Has_ref,Has_bg,k,tau,t12,"
+                 "Bleach_frame,Fit_end,Has_ref,Has_bg,k,tau,t12,"
                  "Plateau,F0,Mobile,R2,Converged,Refit_count,Last_refit,Warnings\n")
         arows = []
         for r in self.audit:
@@ -1395,14 +1397,13 @@ class FrapAnalyzer(object):
                 _csv_escape(r["time"]), _csv_escape(r["image"]), str(r["channel"]),
                 "%.4g" % r["dt"], _csv_escape(r.get("time_unit", "s")), r["dt_source"],
                 str(r["pre_frames"]), str(r["baseline"]), _csv_escape(r["model"]),
-                "yes" if r["auto_bf"] else "no",
+                _yn(r["auto_bf"]),
                 str(r["bleach_frame"]), str(r["fit_end"]),
-                "yes" if r["reg"] else "no",
-                "yes" if r["has_ref"] else "no", "yes" if r["has_bg"] else "no",
+                _yn(r["has_ref"]), _yn(r["has_bg"]),
                 _num(r["k"], "%.6g"), _num(r["tau"], "%.6g"), _num(r["t12"], "%.6g"),
                 _num(r["plateau"], "%.6g"), _num(r["F0"], "%.6g"),
                 _num(r["mobile"], "%.6g"), _num(r["r2"], "%.6g"),
-                "yes" if r["converged"] else "no",
+                _yn(r["converged"]),
                 str(r.get("refit_count", 0)),
                 _csv_escape(r.get("last_refit_time", "")),
                 _csv_escape(r["warnings"]),
@@ -1454,12 +1455,34 @@ class _PhaseRunnable(Runnable):
     def run(self):
         self.gui._apply_phase(self.phase)
 
-class _CreditsWatcher(Runnable):
-    def __init__(self, analyzer):
-        self.analyzer = analyzer
+class _DriftWorker(Thread):
+    def __init__(self, gui, imp, anchor, opts):
+        Thread.__init__(self)
+        self.gui = gui
+        self.imp = imp
+        self.anchor = anchor
+        self.opts = opts
+        self.res = None
+        self.error = None
 
     def run(self):
-        self.analyzer._credits_loop()
+        try:
+            res = FrapResult()
+            self.gui.analyzer._register_ncc(res, self.imp, self.anchor, None,
+                                            self.opts)
+            self.res = res
+        except Exception as e:
+            self.error = e
+        SwingUtilities.invokeLater(_DriftDone(self.gui, self.res, self.error))
+
+class _DriftDone(Runnable):
+    def __init__(self, gui, res, error):
+        self.gui = gui
+        self.res = res
+        self.error = error
+
+    def run(self):
+        self.gui._drift_done(self.res, self.error)
 
 class _SliderListener(ChangeListener):
     def __init__(self, cb):
@@ -1468,12 +1491,20 @@ class _SliderListener(ChangeListener):
     def stateChanged(self, e):
         self.cb()
 
+class _CloseAdapter(WindowAdapter):
+    def __init__(self, gui):
+        self.gui = gui
+
+    def windowClosing(self, e):
+        self.gui._disposed = True
+
 class FrapGui(object):
 
     def __init__(self):
         if _FRAP_GUI:
             try:
                 old = _FRAP_GUI[0]
+                old._disposed = True
                 if old.dyn_timer is not None:
                     old.dyn_timer.stop()
                 if old.dyn_frame is not None:
@@ -1485,7 +1516,7 @@ class FrapGui(object):
         _FRAP_GUI[:] = [self]
         self.analyzer = FrapAnalyzer()
         self.result = None
-        self._current_model = "offset"
+        self._current_model = "double"
         self.roi_slots = {"bleach": None, "ref": None, "bg": None}
         self.manual_follow = False
         self.manual_keyframes = {"bleach": [], "ref": [], "bg": []}
@@ -1497,6 +1528,7 @@ class FrapGui(object):
         self.dyn_timer = None
         self.center_panel = None
         self._busy = False
+        self._disposed = False
         self.btn_analyze = None
         self.btn_export = None
         self.btn_export_figure = None
@@ -1510,6 +1542,7 @@ class FrapGui(object):
     def _build(self):
         self.frame = JFrame("FRAP GUI Analyzer")
         self.frame.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE)
+        self.frame.addWindowListener(_CloseAdapter(self))
 
         imp = WindowManager.getCurrentImage()
         nch = imp.getNChannels() if imp else 1
@@ -1601,9 +1634,9 @@ class FrapGui(object):
 
         left.add(JLabel("Fit model:"))
         modelPanel = JPanel(FlowLayout(FlowLayout.LEFT, 4, 0))
-        self.radOffset = JRadioButton("Offset plateau", True)
+        self.radOffset = JRadioButton("Offset plateau", False)
         self.radNoOffset = JRadioButton("No offset", False)
-        self.radDouble = JRadioButton("Double exp", False)
+        self.radDouble = JRadioButton("Double exp", True)
         bg = ButtonGroup()
         bg.add(self.radOffset)
         bg.add(self.radNoOffset)
@@ -1624,11 +1657,10 @@ class FrapGui(object):
         self.autoCheck.addActionListener(_Listener(self._toggle_manual))
 
         left.add(JLabel("Drift correction:"))
-        self.regCheck = JCheckBox("Run StackReg on this channel", False)
-        left.add(self.regCheck)
-
-        left.add(JLabel(""))
-        left.add(JLabel("StackReg popup: pick Transformation, click OK."))
+        self.regBtn = JButton("Drift correction")
+        self.regBtn.addActionListener(_Listener(self._open_drift_dialog))
+        left.add(self.regBtn)
+        left.add(JLabel("NCC aligns the stack; then click Analyze."))
 
         self.textarea = JTextArea(18, 34)
         self.textarea.setEditable(False)
@@ -1813,9 +1845,8 @@ class FrapGui(object):
             except ValueError:
                 raise RuntimeError("Manual bleach frame must be an integer.")
 
-        do_reg = self.regCheck.isSelected()
         return (channel, dt_override, baseline, model, auto_bf, manual_bf,
-                pre_frames, fit_end, do_reg)
+                pre_frames, fit_end)
 
     def _roi_color(self, role):
         return {"bleach": Color.RED, "ref": Color.GREEN, "bg": Color.BLUE}[role]
@@ -1886,7 +1917,6 @@ class FrapGui(object):
         roi.setColor(self._roi_color(role))
         rm.addRoi(roi)
         rm.rename(rm.getCount() - 1, name)
-        # A fresh assignment invalidates any manual positions recorded for it
         self.manual_keyframes[role] = []
         self._reload_rois()
         self._refresh_key_status()
@@ -1926,6 +1956,23 @@ class FrapGui(object):
                 pass
         self.roi_slots[role] = None
         self.manual_keyframes[role] = []
+        self._reload_rois()
+        self._refresh_key_status()
+
+    def _clear_all_rois(self):
+        rm = RoiManager.getInstance()
+        for role in ("bleach", "ref", "bg"):
+            self._delete_named(rm, self._role_name(role))
+            self.manual_keyframes[role] = []
+        imp = WindowManager.getCurrentImage()
+        if imp is not None:
+            imp.deleteRoi()
+            imp.updateImage()
+        if rm is not None:
+            try:
+                rm.updateShowAll()
+            except Exception:
+                pass
         self._reload_rois()
         self._refresh_key_status()
 
@@ -1980,25 +2027,134 @@ class FrapGui(object):
         self.prog_panel.setVisible(busy)
         self.progress_bar.setVisible(busy)
         self.progress_label.setText(msg)
-        if self.btn_analyze is not None:
-            self.btn_analyze.setEnabled(not busy)
-        if self.btn_export is not None:
-            self.btn_export.setEnabled(not busy)
-        if self.btn_export_figure is not None:
-            self.btn_export_figure.setEnabled(not busy)
+        for btn in (self.btn_analyze, self.btn_export, self.btn_export_figure,
+                    getattr(self, "regBtn", None)):
+            if btn is not None:
+                btn.setEnabled(not busy)
         self.frame.validate()
         self.frame.repaint()
+
+    def _current_roi_map(self):
+        roi_map = {k: (v["roi"] if v else None)
+                   for k, v in self.roi_slots.items()}
+        if any(r is not None for r in roi_map.values()):
+            return roi_map
+        rm = RoiManager.getInstance()
+        rois = rm.getRoisAsArray() if rm is not None else []
+        rois = list(rois) if rois is not None else []
+        if len(rois) >= 1:
+            roi_map["bleach"] = rois[0]
+        if len(rois) >= 2:
+            roi_map["ref"] = rois[1]
+        if len(rois) >= 3:
+            roi_map["bg"] = rois[2]
+        return roi_map
+
+    def _open_drift_dialog(self):
+        if self._busy:
+            return
+        dlg = JDialog(self.frame, "NCC drift alignment", True)
+        radSpinner = JSpinner(SpinnerNumberModel(NCC_REG_RADIUS, 0, 99, 1))
+        refSpinner = JSpinner(SpinnerNumberModel(NCC_REG_REF_FRAMES, 1, 99, 1))
+        polBox = JComboBox()
+        polBox.addItem("bright")
+        polBox.addItem("dark")
+        form = JPanel(GridLayout(0, 2, 6, 6))
+        form.add(JLabel("Search radius (px):", JLabel.RIGHT))
+        form.add(radSpinner)
+        form.add(JLabel("Ref frames:", JLabel.RIGHT))
+        form.add(refSpinner)
+        form.add(JLabel("Bright/dark:", JLabel.RIGHT))
+        form.add(polBox)
+
+        def on_apply():
+            try:
+                radius = int(radSpinner.getValue())
+                ref = int(refSpinner.getValue())
+            except Exception:
+                JOptionPane.showMessageDialog(
+                    dlg, "Search radius / ref must be integers.",
+                    "Input error", JOptionPane.WARNING_MESSAGE)
+                return
+            if radius < 0 or ref < 1:
+                JOptionPane.showMessageDialog(
+                    dlg, "Search radius >= 0, ref >= 1.",
+                    "Input error", JOptionPane.WARNING_MESSAGE)
+                return
+            opts = {"radius": radius, "ref": ref,
+                    "pol": str(polBox.getSelectedItem())}
+            dlg.dispose()
+            self._apply_drift(opts)
+
+        applyBtn = JButton("Apply")
+        applyBtn.addActionListener(_Listener(on_apply))
+        cancelBtn = JButton("Cancel")
+        cancelBtn.addActionListener(_Listener(dlg.dispose))
+        bp = JPanel(FlowLayout(FlowLayout.CENTER, 6, 6))
+        bp.add(applyBtn)
+        bp.add(cancelBtn)
+        root = JPanel(BorderLayout(8, 8))
+        root.add(form, BorderLayout.CENTER)
+        root.add(bp, BorderLayout.SOUTH)
+        dlg.add(root)
+        dlg.pack()
+        dlg.setLocationRelativeTo(self.frame)
+        dlg.setVisible(True)
+
+    def _apply_drift(self, opts):
+        imp = WindowManager.getCurrentImage()
+        if imp is None:
+            JOptionPane.showMessageDialog(
+                self.frame, "No active image window.", "No image",
+                JOptionPane.WARNING_MESSAGE)
+            return
+        roi_map = self._current_roi_map()
+        anchor = roi_map.get("bleach")
+        if anchor is None:
+            JOptionPane.showMessageDialog(
+                self.frame, "No bleach ROI; assign one first.", "No ROI",
+                JOptionPane.WARNING_MESSAGE)
+            return
+        self._drift_imp = imp
+        self._set_busy(True, "Aligning drift (NCC, bleach ROI), please wait...")
+        _DriftWorker(self, imp, anchor, opts).start()
+
+    def _drift_done(self, res, error):
+        if getattr(self, "_disposed", False):
+            return
+        try:
+            if error is not None:
+                JOptionPane.showMessageDialog(
+                    self.frame, "Drift correction failed: " + str(error),
+                    "FRAP", JOptionPane.ERROR_MESSAGE)
+                return
+            if res is not None and res.reg_done:
+                msg = "Drift aligned: max |dx|=%d, max |dy|=%d px, %d frames." % (
+                    res.reg_max_dx, res.reg_max_dy, res.reg_frames)
+                if res.reg_flagged:
+                    msg += "  Weak/ambiguous: %d frames." % res.reg_flagged
+                self.textarea.append("\n" + msg + "\n")
+                if getattr(self, "_drift_imp", None) is not None:
+                    try:
+                        self._drift_imp.updateImage()
+                    except Exception:
+                        pass
+            else:
+                reason = "; ".join(res.warnings) if res is not None else "unknown"
+                JOptionPane.showMessageDialog(
+                    self.frame, "Drift alignment skipped. " + reason,
+                    "Registration not applied", JOptionPane.WARNING_MESSAGE)
+        finally:
+            self._set_busy(False, " ")
 
     def phase_callback(self, phase):
         SwingUtilities.invokeLater(_PhaseRunnable(self, phase))
 
     def _apply_phase(self, phase):
-        if phase == "registration":
-            self.progress_label.setText(
-                "Waiting for StackReg: pick transformation, click OK.")
-        else:
-            self.progress_label.setText(
-                "Working: analyzing stack, please wait...")
+        if getattr(self, "_disposed", False):
+            return
+        self.progress_label.setText(
+            "Working: analyzing stack, please wait...")
 
     def on_analyze(self):
         if self._busy:
@@ -2021,13 +2177,12 @@ class FrapGui(object):
         keyframes = None
         if self.followCheck.isSelected():
             keyframes = dict((k, list(v)) for k, v in self.manual_keyframes.items())
-        if params[8]:
-            self._set_busy(True, "Waiting for StackReg: pick transformation, click OK.")
-        else:
-            self._set_busy(True, "Working: analyzing stack, please wait...")
+        self._set_busy(True, "Working: analyzing stack, please wait...")
         _AnalyzeWorker(self, params, roi_map, keyframes).start()
 
     def _analyze_done(self, res, error):
+        if getattr(self, "_disposed", False):
+            return
         try:
             if error is not None:
                 kept = ("\nPrevious successful result is retained."
@@ -2039,23 +2194,11 @@ class FrapGui(object):
                 return
             self.result = res
             self._render(res)
-            if res.reg_requested and not res.reg_done:
-                if getattr(res, "reg_missing", False):
-                    msg = ("StackReg/TurboReg not installed; drift correction "
-                           "skipped. Analysis continues on the unregistered stack.")
-                    title = "StackReg not installed"
-                else:
-                    msg = ("StackReg left the stack unchanged (dialog cancelled "
-                           "or no motion); analyzed on the unregistered stack.")
-                    title = "Registration not applied"
-                JOptionPane.showMessageDialog(self.frame, msg, title,
-                                              JOptionPane.WARNING_MESSAGE)
             self.analyzer.fill_table(res)
             self._open_dynamic(res)
         finally:
             self._set_busy(False, " ")
 
-    # ---- dynamic fit window (with debounced slider refit) ----
     def _open_dynamic(self, res):
         if self.dyn_timer is not None:
             self.dyn_timer.stop()
@@ -2252,7 +2395,6 @@ class FrapGui(object):
         return None
 
     def _remember_dir(self, path):
-        # A fixed DEFAULT_EXPORT_DIR always wins, so nothing to remember then.
         try:
             if DEFAULT_EXPORT_DIR and DEFAULT_EXPORT_DIR.strip():
                 return
@@ -2313,12 +2455,10 @@ class FrapGui(object):
             pdf_path = png_path = None
             fos_pdf = fos_png = None
             try:
-                # Probe a writable stem through the PDF stream (lock fallback).
                 fos_pdf, pdf_path = _open_export_stream(base + ".pdf")
                 stem = pdf_path[:-4]
                 png_path = stem + ".png"
 
-                # Render the shared plot to a high-resolution buffered image.
                 img = BufferedImage(int(W * scale), int(H * scale),
                                     BufferedImage.TYPE_INT_RGB)
                 g2 = img.createGraphics()
@@ -2339,7 +2479,6 @@ class FrapGui(object):
                     fos_png.close()
                     fos_png = None
 
-                # Vector PDF from the same drawing routine.
                 try:
                     doc = Document(Rectangle(W, H))
                     writer = PdfWriter.getInstance(doc, fos_pdf)
@@ -2385,6 +2524,7 @@ class FrapGui(object):
             self.dyn_timer.stop()
             self.dyn_timer = None
         self.result = None
+        self._clear_all_rois()
         self.textarea.setText(
             "Configure ROI and parameters, then click Analyze.\n"
             "Results will appear here."
@@ -2397,32 +2537,26 @@ class FrapGui(object):
         manual = "\n".join([
         "FRAP GUI Analyzer - Help",
         "",
-        "Pipeline: background subtraction -> pre-bleach normalization -> reference",
-        "correction -> OLS grid fit (single/double exp) -> metrics, curve, CSV/PDF+PNG.",
+        "Steps: open 2D+t stack -> assign ROIs -> set channel/frames/model ->",
+        "optional Drift correction (Apply) -> Analyze. Drag the slider to refit.",
         "",
-        "Quick start:",
-        "1. Open the 2D+t FRAP stack (pre-bleach, bleach, recovery frames).",
-        "2. Draw an area ROI; assign Bleach (red, required), Reference (green) and",
-        "   Background (blue) optional in the ROI roles panel.",
-        "3. Set channel, pre-bleach / F0 frames, model, bleach frame, fit end, dt,",
-        "   optional StackReg; click Analyze. Drag the slider to refit live.",
+        "ROIs: Bleach (red, required) = target; Reference (green) = unbleached",
+        "region in the same cell; Background (blue) = no-signal area. Area ROIs",
+        "only; line/point rejected.",
         "",
-        "ROI roles: Bleach = target area. Reference = unbleached region in the same",
-        "cell (missing -> no reference correction). Background = no-signal area",
-        "(missing -> background treated as 0). Area ROIs only; line/point rejected.",
+        "Drift correction: translation-only NCC over the bleach ROI",
+        "rectangle. Set search radius / ref frames / polarity, Apply to",
+        "align; then Analyze.",
         "",
         "Metrics: k = rate constant, tau = 1/k, t1/2 = ln2/k; F_inf = plateau;",
-        "F0 = trough mean (fixed after first Analyze). Mobile fraction (Recovery %) =",
-        "100*(F_inf-F0)/(1-F0); Immobile fraction = 1 - mobile. R2 = fit quality;",
-        "a boundary hit flag means k hit the search edge, review the k range.",
+        "F0 = trough mean (fixed after first Analyze); Mobile (Recovery %) =",
+        "100*(F_inf-F0)/(1-F0); Immobile = 1 - mobile; R2 = fit quality. A",
+        "boundary-hit flag means k hit the search edge.",
         "",
-        "Exports: ResultsTable per-frame; *_curve.csv, *_summary.csv, *_audit.csv;",
-        "Export Figure writes a scalable PDF and a high-resolution PNG.",
-        "",
-        "Notes: Z-stack without time is treated as 2D+t (warning). StackReg corrects",
-        "whole-field drift only. The tool does not compute diffusion coefficient D.",
+        "Exports: per-frame ResultsTable; *_curve/summary/audit.csv; Export",
+        "Figure writes a scalable PDF and a high-resolution PNG.",
         ])
-        area = JTextArea(24, 76)
+        area = JTextArea(18, 72)
         area.setEditable(False)
         area.setLineWrap(True)
         area.setWrapStyleWord(True)
@@ -2464,7 +2598,6 @@ class FrapGui(object):
                 res.fit_end, res.n_frames, res.suggest_end),
             "Pre-bleach frames used: %d" % res.pre_used,
             "Bpre=%.3f  Npre=%.3f" % (res.Bpre, res.Npre),
-            "Registration: " + ("done - " + res.reg_method if res.reg_done else "skipped"),
             "Model: " + model_label,
             "Formula: " + res.formula,
             "Fit convergence: " + ("converged" if res.converged
