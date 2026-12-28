@@ -2,7 +2,7 @@
 
 import math
 
-from ij import IJ, WindowManager
+from ij import IJ, WindowManager, ImageStack
 from ij.plugin.frame import RoiManager
 from ij.process import ImageStatistics
 from ij.measure import Measurements, ResultsTable
@@ -39,6 +39,8 @@ NCC_REG_NCC_MIN = 0.30      # below -> weak match flag
 NCC_REG_MARGIN_MIN = 0.10   # peak1-peak2 below -> ambiguous flag
 
 _FRAP_GUI = []
+_ROI_META = {"bleach": ("Bleach", Color.RED), "ref": ("Ref", Color.GREEN),
+             "bg": ("BG", Color.BLUE)}
 
 def _is_nan(v):
     if v is None:
@@ -61,7 +63,6 @@ def _csv_escape(s):
     return '"%s"' % txt
 
 def _safe_filename(name, fallback="image"):
-    """Make an image title safe for use as a file-name prefix."""
     if name is None:
         return fallback
     txt = str(name).strip()
@@ -74,14 +75,12 @@ def _safe_filename(name, fallback="image"):
     return txt[:120] or fallback
 
 def _figure_base(path):
-    """Strip a trailing .pdf/.png so paired outputs share one stem."""
     p = path.lower()
     if p.endswith(".pdf") or p.endswith(".png"):
         return path[:-4]
     return path
 
 def _open_export_stream(path):
-    """Open an output stream; on lock, fall back to _v2/_v3..., return (stream, path)."""
     base = _figure_base(path)
     if path.lower().endswith(".pdf"):
         ext = ".pdf"
@@ -134,7 +133,7 @@ def _draw_plot(g, res, W, H):
         ph = 40.0
 
     xs = [t for t in res.t if not _is_nan(t)]
-    xmin = 0.0
+    xmin = min(xs) if xs else 0.0
     xmax = max(xs) if xs else 1.0
     ys = [v for v in res.norm if not _is_nan(v)]
     ymin = min(ys) if ys else 0.0
@@ -382,6 +381,14 @@ class FrapAnalyzer(object):
             res.warnings.append("Registration skipped: fewer than 2 frames.")
             self._emit(phase_cb, "analyze")
             return
+
+        # Virtual stacks (CZI) load slices lazily; materialize so translate persists.
+        if st.isVirtual():
+            dst = ImageStack(w, h)
+            for s in range(1, n + 1):
+                dst.addSlice(st.getProcessor(s).duplicate())
+            imp.setStack(dst, imp.getNChannels(), imp.getNSlices(), imp.getNFrames())
+            st = imp.getImageStack()
 
         pts = []
         if anchor_roi is not None and anchor_roi.isArea():
@@ -746,7 +753,7 @@ class FrapAnalyzer(object):
                     v = B[i] / Bpre
                 norm.append(v)
             res.norm = norm
-            res.t = [i * dt for i in range(n)]
+            res.t = [(i - bf) * dt for i in range(n)]
 
             nb = max(1, min(int(baseline), n - bf))
             f0_vals = [v for v in norm[bf:bf + nb] if not _is_nan(v)]
@@ -1436,16 +1443,18 @@ class _AnalyzeWorker(Thread):
                                        self.manual_keyframes]))
         except Exception as e:
             self.error = e
-        SwingUtilities.invokeLater(_FinishRunnable(self.gui, self.res, self.error))
+        SwingUtilities.invokeLater(
+            _DoneRunnable(self.gui, self.res, self.error, self.gui._analyze_done))
 
-class _FinishRunnable(Runnable):
-    def __init__(self, gui, res, error):
+class _DoneRunnable(Runnable):
+    def __init__(self, gui, res, error, cb):
         self.gui = gui
         self.res = res
         self.error = error
+        self.cb = cb
 
     def run(self):
-        self.gui._analyze_done(self.res, self.error)
+        self.cb(self.res, self.error)
 
 class _PhaseRunnable(Runnable):
     def __init__(self, gui, phase):
@@ -1473,16 +1482,8 @@ class _DriftWorker(Thread):
             self.res = res
         except Exception as e:
             self.error = e
-        SwingUtilities.invokeLater(_DriftDone(self.gui, self.res, self.error))
-
-class _DriftDone(Runnable):
-    def __init__(self, gui, res, error):
-        self.gui = gui
-        self.res = res
-        self.error = error
-
-    def run(self):
-        self.gui._drift_done(self.res, self.error)
+        SwingUtilities.invokeLater(
+            _DoneRunnable(self.gui, self.res, self.error, self.gui._drift_done))
 
 class _SliderListener(ChangeListener):
     def __init__(self, cb):
@@ -1497,6 +1498,8 @@ class _CloseAdapter(WindowAdapter):
 
     def windowClosing(self, e):
         self.gui._disposed = True
+        if getattr(self.gui, "_img_timer", None) is not None:
+            self.gui._img_timer.stop()
 
 class FrapGui(object):
 
@@ -1507,6 +1510,8 @@ class FrapGui(object):
                 old._disposed = True
                 if old.dyn_timer is not None:
                     old.dyn_timer.stop()
+                if getattr(old, "_img_timer", None) is not None:
+                    old._img_timer.stop()
                 if old.dyn_frame is not None:
                     old.dyn_frame.dispose()
                 if old.frame is not None:
@@ -1526,6 +1531,10 @@ class FrapGui(object):
         self.dyn_param = None
         self.dyn_end_label = None
         self.dyn_timer = None
+        self._dt_imp = None
+        self._roi_imp = None
+        self._drift_opts = {}
+        self._img_timer = None
         self.center_panel = None
         self._busy = False
         self._disposed = False
@@ -1535,6 +1544,9 @@ class FrapGui(object):
         self.progress_bar = None
         self.progress_label = None
         self._build()
+        self._sync_active_image()
+        self._img_timer = Timer(500, _Listener(self._sync_active_image))
+        self._img_timer.start()
         self.frame.pack()
         self.frame.setLocationRelativeTo(None)
         self.frame.setVisible(True)
@@ -1660,7 +1672,6 @@ class FrapGui(object):
         self.regBtn = JButton("Drift correction")
         self.regBtn.addActionListener(_Listener(self._open_drift_dialog))
         left.add(self.regBtn)
-        left.add(JLabel("NCC aligns the stack; then click Analyze."))
 
         self.textarea = JTextArea(18, 34)
         self.textarea.setEditable(False)
@@ -1684,16 +1695,11 @@ class FrapGui(object):
         right.setMinimumSize(Dimension(360, 360))
 
         btnPanel = JPanel(FlowLayout(FlowLayout.CENTER, 6, 6))
-        self.btn_analyze = JButton("Analyze")
-        self.btn_analyze.addActionListener(_Listener(self.on_analyze))
-        self.btn_export = JButton("Export CSV")
-        self.btn_export.addActionListener(_Listener(self.on_export))
-        self.btn_export_figure = JButton("Export Figure")
-        self.btn_export_figure.addActionListener(_Listener(self.on_export_figure))
-        btnClear = JButton("Clear")
-        btnClear.addActionListener(_Listener(self.on_clear))
-        btnHelp = JButton("Help")
-        btnHelp.addActionListener(_Listener(self.on_help))
+        self.btn_analyze = self._mk_btn("Analyze", self.on_analyze)
+        self.btn_export = self._mk_btn("Export CSV", self.on_export)
+        self.btn_export_figure = self._mk_btn("Export Figure", self.on_export_figure)
+        btnClear = self._mk_btn("Clear", self.on_clear)
+        btnHelp = self._mk_btn("Help", self.on_help)
         btnPanel.add(self.btn_analyze)
         btnPanel.add(self.btn_export)
         btnPanel.add(self.btn_export_figure)
@@ -1812,6 +1818,17 @@ class FrapGui(object):
                 self.key_status.setText("manual positions  " + "  ".join(parts))
         self._refresh_roi_status()
 
+    def _sync_active_image(self):
+        if getattr(self, "_disposed", False):
+            return
+        imp = WindowManager.getCurrentImage()
+        if imp is self._dt_imp:
+            return
+        self._dt_imp = imp
+        if imp is not None:
+            md = FrapAnalyzer._metadata_dt(imp, imp.getCalibration())
+            self.dtField.setText(str(md if md is not None else 1.0))
+
     def _read_params(self):
         channel = int(str(self.channelCombo.getSelectedItem()))
         try:
@@ -1849,10 +1866,10 @@ class FrapGui(object):
                 pre_frames, fit_end)
 
     def _roi_color(self, role):
-        return {"bleach": Color.RED, "ref": Color.GREEN, "bg": Color.BLUE}[role]
+        return _ROI_META[role][1]
 
     def _roi_tag(self, role):
-        return {"bleach": "Bleach", "ref": "Ref", "bg": "BG"}[role]
+        return _ROI_META[role][0]
 
     def _role_name(self, role):
         return "FRAP_" + self._roi_tag(role)
@@ -1917,6 +1934,7 @@ class FrapGui(object):
         roi.setColor(self._roi_color(role))
         rm.addRoi(roi)
         rm.rename(rm.getCount() - 1, name)
+        self._roi_imp = imp
         self.manual_keyframes[role] = []
         self._reload_rois()
         self._refresh_key_status()
@@ -1942,9 +1960,13 @@ class FrapGui(object):
             imp.show()
             IJ.selectWindow(imp.getTitle())
 
+    def _drop_rm(self, rm, role):
+        self._delete_named(rm, self._role_name(role))
+        self.manual_keyframes[role] = []
+
     def _clear_roi(self, role):
         rm = RoiManager.getInstance()
-        self._delete_named(rm, self._role_name(role))
+        self._drop_rm(rm, role)
         imp = WindowManager.getCurrentImage()
         if imp is not None:
             imp.deleteRoi()
@@ -1955,15 +1977,13 @@ class FrapGui(object):
             except Exception:
                 pass
         self.roi_slots[role] = None
-        self.manual_keyframes[role] = []
         self._reload_rois()
         self._refresh_key_status()
 
     def _clear_all_rois(self):
         rm = RoiManager.getInstance()
         for role in ("bleach", "ref", "bg"):
-            self._delete_named(rm, self._role_name(role))
-            self.manual_keyframes[role] = []
+            self._drop_rm(rm, role)
         imp = WindowManager.getCurrentImage()
         if imp is not None:
             imp.deleteRoi()
@@ -1984,7 +2004,7 @@ class FrapGui(object):
             for i in range(rm.getCount()):
                 by_name[rm.getName(i)] = i
             for role in ("bleach", "ref", "bg"):
-                key = "FRAP_" + self._roi_tag(role)
+                key = self._role_name(role)
                 if key in by_name:
                     self.roi_slots[role] = {"roi": rm.getRoi(by_name[key]),
                                             "idx": by_name[key]}
@@ -2022,6 +2042,11 @@ class FrapGui(object):
                 status.setText(("missing" if role == "bleach" else "none") + ktxt)
                 status.setForeground(Color.RED if role == "bleach" else Color.GRAY)
 
+    def _mk_btn(self, text, cb):
+        b = JButton(text)
+        b.addActionListener(_Listener(cb))
+        return b
+
     def _set_busy(self, busy, msg=" "):
         self._busy = busy
         self.prog_panel.setVisible(busy)
@@ -2050,15 +2075,31 @@ class FrapGui(object):
             roi_map["bg"] = rois[2]
         return roi_map
 
+    def _check_roi_imp(self, imp):
+        if self._roi_imp is not None and imp is not self._roi_imp:
+            self._clear_all_rois()
+            self._roi_imp = None
+            JOptionPane.showMessageDialog(
+                self.frame,
+                "ROIs belong to another image; please re-assign.",
+                "ROI reset", JOptionPane.WARNING_MESSAGE)
+            return False
+        return True
+
     def _open_drift_dialog(self):
         if self._busy:
             return
         dlg = JDialog(self.frame, "NCC drift alignment", True)
-        radSpinner = JSpinner(SpinnerNumberModel(NCC_REG_RADIUS, 0, 99, 1))
-        refSpinner = JSpinner(SpinnerNumberModel(NCC_REG_REF_FRAMES, 1, 99, 1))
+        d = self._drift_opts
+        rad = int(d.get("radius", NCC_REG_RADIUS))
+        ref = int(d.get("ref", NCC_REG_REF_FRAMES))
+        pol = str(d.get("pol", "bright"))
+        radSpinner = JSpinner(SpinnerNumberModel(rad, 0, 99, 1))
+        refSpinner = JSpinner(SpinnerNumberModel(ref, 1, 99, 1))
         polBox = JComboBox()
         polBox.addItem("bright")
         polBox.addItem("dark")
+        polBox.setSelectedItem(pol)
         form = JPanel(GridLayout(0, 2, 6, 6))
         form.add(JLabel("Search radius (px):", JLabel.RIGHT))
         form.add(radSpinner)
@@ -2083,6 +2124,7 @@ class FrapGui(object):
                 return
             opts = {"radius": radius, "ref": ref,
                     "pol": str(polBox.getSelectedItem())}
+            self._drift_opts = opts
             dlg.dispose()
             self._apply_drift(opts)
 
@@ -2107,6 +2149,8 @@ class FrapGui(object):
             JOptionPane.showMessageDialog(
                 self.frame, "No active image window.", "No image",
                 JOptionPane.WARNING_MESSAGE)
+            return
+        if not self._check_roi_imp(imp):
             return
         roi_map = self._current_roi_map()
         anchor = roi_map.get("bleach")
@@ -2158,6 +2202,9 @@ class FrapGui(object):
 
     def on_analyze(self):
         if self._busy:
+            return
+        imp = WindowManager.getCurrentImage()
+        if not self._check_roi_imp(imp):
             return
         try:
             params = self._read_params()
@@ -2537,24 +2584,14 @@ class FrapGui(object):
         manual = "\n".join([
         "FRAP GUI Analyzer - Help",
         "",
-        "Steps: open 2D+t stack -> assign ROIs -> set channel/frames/model ->",
-        "optional Drift correction (Apply) -> Analyze. Drag the slider to refit.",
+        "Open 2D+t stack -> assign ROIs (Bleach/Ref/BG, area only) -> set channel/frames/model ->",
+        "optional Drift correction -> Analyze; drag the slider to refit.",
         "",
-        "ROIs: Bleach (red, required) = target; Reference (green) = unbleached",
-        "region in the same cell; Background (blue) = no-signal area. Area ROIs",
-        "only; line/point rejected.",
+        "Metrics: k=rate constant, tau=1/k, t1/2=ln2/k, F_inf=plateau; F0=trough mean (fixed after",
+        "first Analyze); Mobile (Recovery %)=100*(F_inf-F0)/(1-F0); Immobile=1-mobile; R2=fit quality.",
+        "Boundary-hit flag: k hit the search edge.",
         "",
-        "Drift correction: translation-only NCC over the bleach ROI",
-        "rectangle. Set search radius / ref frames / polarity, Apply to",
-        "align; then Analyze.",
-        "",
-        "Metrics: k = rate constant, tau = 1/k, t1/2 = ln2/k; F_inf = plateau;",
-        "F0 = trough mean (fixed after first Analyze); Mobile (Recovery %) =",
-        "100*(F_inf-F0)/(1-F0); Immobile = 1 - mobile; R2 = fit quality. A",
-        "boundary-hit flag means k hit the search edge.",
-        "",
-        "Exports: per-frame ResultsTable; *_curve/summary/audit.csv; Export",
-        "Figure writes a scalable PDF and a high-resolution PNG.",
+        "Exports: per-frame ResultsTable; *_curve/summary/audit.csv; Export Figure = PDF + PNG.",
         ])
         area = JTextArea(18, 72)
         area.setEditable(False)
@@ -2577,7 +2614,6 @@ class FrapGui(object):
         src_label = {"manual": "manual",
                      "metadata": "metadata",
                      "default": "frame index"}.get(res.dt_source, res.dt_source)
-        bf_t = res.t[res.bf] if res.t and res.bf < len(res.t) else res.bf * res.dt
         unit = res.time_unit or "s"
         lines = [
             "Image: " + res.title,
@@ -2593,7 +2629,7 @@ class FrapGui(object):
             "Min B-corrected ROI mean: frame %s = %s" % (
                 res.minB_frame if res.minB_frame is not None else "NA",
                 _fmt(res.minB_value)),
-            "Bleach frame: %d (t=%.2f %s)" % (res.bf + 1, bf_t, unit),
+            "Bleach frame: %d" % (res.bf + 1),
             "Fit end frame: %d / %d   (suggested: %d)" % (
                 res.fit_end, res.n_frames, res.suggest_end),
             "Pre-bleach frames used: %d" % res.pre_used,
